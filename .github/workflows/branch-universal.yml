@@ -1,6 +1,10 @@
 name: Branch TV Universal APK
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/branch-universal.yml'
 permissions:
   contents: read
 jobs:
