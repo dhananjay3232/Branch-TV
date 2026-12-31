@@ -1,4 +1,4 @@
-name: Branch TV Universal APK (Fast Cached)
+name: Branch TV + Mobile APKs (Fast Cached)
 on:
   workflow_dispatch:
   push:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -56,7 +56,7 @@ jobs:
           pattern = re.compile(r'(<string\b[^>]*\bname="([^"]+)"[^>]*>)([^<]*)(</string>)')
           exempt = {"source_import_nuvio", "source_import_json_addon"}
           def rebrand(match):
-              if match.group(2) in exempt:
+              if match.group(2) in exempt or any(key in match.group(2).lower() for key in ("license", "attribution", "copyright", "credit")):
                   return match.group(0)
               value = re.sub(r"\bNuvio(?: TV)?\b", "Branch", match.group(3))
               return match.group(1) + value + match.group(4)
@@ -66,6 +66,96 @@ jobs:
               updated = pattern.sub(rebrand, original)
               if updated != original:
                   path.write_text(updated, encoding="utf-8")
+          PY
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          app = root / "app"
+          src = app / "src/main/java/com/nuvio/tv"
+
+          def change(path, old, new):
+              text = path.read_text(encoding="utf-8")
+              if text.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one patch anchor in {path}: {old[:80]}")
+              path.write_text(text.replace(old,new,1),encoding="utf-8")
+
+          g = app / "build.gradle.kts"
+          change(g, 'val branchTvOnly = parseBooleanProperty(providers.gradleProperty("branchTvOnly").orNull)', '''val branchTvOnly = parseBooleanProperty(providers.gradleProperty("branchTvOnly").orNull)
+          val branchTarget = providers.gradleProperty("branchTarget").orElse("auto").get()
+          require(branchTarget in setOf("auto", "tv", "mobile"))
+          val branchSingleAbi = providers.gradleProperty("branchSingleAbi").orNull
+          require(branchSingleAbi == null || branchSingleAbi in setOf("armeabi-v7a", "arm64-v8a"))''')
+          change(g, 'applicationId = "tv.branch.tv"', 'applicationId = if (branchTarget == "mobile") "tv.branch.mobile" else "tv.branch.tv"\n        buildConfigField("String", "BRANCH_TARGET", "\\"$branchTarget\\"")')
+          change(g, 'if (branchTvOnly || branchArmUniversal) {', 'if (branchSingleAbi != null) {\n                include(requireNotNull(branchSingleAbi))\n            } else if (branchTvOnly || branchArmUniversal) {')
+          change(g, 'isUniversalApk = !branchTvOnly', 'isUniversalApk = !branchTvOnly && branchSingleAbi == null')
+          change(g, 'variant.applicationId.set(if (isPlaystore) "tv.branch.tv.playstore.debug" else "tv.branch.tv.debug")', 'variant.applicationId.set(if (isPlaystore) "tv.branch.tv.playstore.debug" else if (branchTarget == "mobile") "tv.branch.mobile.debug" else "tv.branch.tv.debug")')
+
+          change(src / "data/local/AppOnboardingDataStore.kt",
+                 'DeviceUsageMode.fromStored(prefs[deviceUsageModeKey])',
+                 '''when (com.nuvio.tv.BuildConfig.BRANCH_TARGET) {
+                      "tv" -> DeviceUsageMode.TV
+                      "mobile" -> DeviceUsageMode.MOBILE
+                      else -> DeviceUsageMode.fromStored(prefs[deviceUsageModeKey])
+                  }''')
+          change(src / "data/local/ExperienceModeDataStore.kt",
+                 '''prefs[modeKey]?.let { value ->
+                      runCatching { ExperienceMode.valueOf(value) }.getOrNull()
+                  }''',
+                 '''if (com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto") ExperienceMode.ADVANCED
+                  else prefs[modeKey]?.let { value ->
+                      runCatching { ExperienceMode.valueOf(value) }.getOrNull()
+                  }''')
+          change(src / "data/local/LayoutPreferenceDataStore.kt",
+                 'val layoutName = prefs[layoutKey] ?: HomeLayout.CINEMA.name',
+                 'val layoutName = if (com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto") HomeLayout.CINEMA.name else prefs[layoutKey] ?: HomeLayout.CINEMA.name')
+          change(src / "data/local/LayoutPreferenceDataStore.kt",
+                 '        prefs[hasChosenKey] ?: false\n    }',
+                 '        com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto" || (prefs[hasChosenKey] ?: false)\n    }')  # only selection-flow anchor, validated below
+
+          # Add help references in existing About/Settings section; do not imply execution compatibility.
+          about = src / "ui/screens/settings/AboutScreen.kt"
+          change(about,'var firstRowFocused by remember { mutableStateOf(false) }',
+                 'var firstRowFocused by remember { mutableStateOf(false) }\n    var sourceHelpExpanded by remember { mutableStateOf(false) }')
+          change(about,'''                            SettingsActionRow(
+                                          title = stringResource(R.string.about_licenses_attributions),''',
+                 '''                            SettingsActionRow(
+                                          title = "Help & Support",
+                                          subtitle = "Source websites and installation references",
+                                          trailingIcon = CinemaGlyphs.ChevronRight,
+                                          onClick = { sourceHelpExpanded = !sourceHelpExpanded }
+                                      )
+                                      if (sourceHelpExpanded) {
+                                          listOf(
+                                              "Stremio · Add-ons" to "https://stremio.github.io/stremio-addon-guide/",
+                                              "Nuvio · Plugins / Add-ons" to "https://nuvio.tv/",
+                                              "CloudStream · Extensions" to "https://github.com/recloudstream/extensions",
+                                              "Flixclusive · Providers" to "https://github.com/flixclusiveorg",
+                                              "Vega · Plugins" to "https://github.com/vega-org/vega-app",
+                                              "Miru · Extensions" to "https://miru.js.org/en/",
+                                              "Seanime · Extensions" to "https://seanime.app/docs",
+                                              "Syncler · Provider packages" to "https://support.syncler.net/troubleshoot/sources/faqs",
+                                              "MovieBox TV · Project reference" to "https://github.com/MrGodFavourite/MovieBox-Tv",
+                                              "Branch · Releases" to "https://github.com/dhananjay3232/Branch-TV/releases"
+                                          ).forEach { (name, url) ->
+                                              SettingsActionRow(
+                                                  title = name,
+                                                  subtitle = url,
+                                                  trailingIcon = CinemaGlyphs.OpenOut,
+                                                  onClick = {
+                                                      runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                                          .onFailure {
+                                                              android.widget.Toast.makeText(context, url, android.widget.Toast.LENGTH_LONG).show()
+                                                          }
+                                                  }
+                                              )
+                                          }
+                                      }
+                                      SettingsActionRow(
+                                          title = stringResource(R.string.about_licenses_attributions),''')
+          print("Dedicated build configuration, onboarding defaults and Help references prepared.")
           PY
           sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d; /^org\.gradle\.caching=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
           printf '\norg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC\norg.gradle.workers.max=2\norg.gradle.daemon=false\norg.gradle.caching=true\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
@@ -89,10 +179,61 @@ jobs:
           bash scripts/cinema_sources/provider_sdk/build_rust_archives.sh "$RUNNER_TEMP/branch-rust" --arm-only
           python3 native/usenet/scripts/fetch_prebuilts.py
           python3 native/usenet/scripts/check_prebuilts.py
-      - name: Compile and verify standalone ARM universal APK
+      - name: Compile dedicated TV and Mobile APKs
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/branch-source"
-          bash scripts/cinema_sources/branch_build_universal.sh "$RUNNER_TEMP/branch-apk" "$RUNNER_TEMP/branch-rust/native-rust-prebuilt"
+          export BRANCH_OUTPUT="$RUNNER_TEMP/branch-apk"
+          mkdir -p "$BRANCH_OUTPUT"
+          printf '\nBRANCH_RUST_STATIC_ROOT=%s\nsdk.dir=%s\n' "$RUNNER_TEMP/branch-rust/native-rust-prebuilt" "$ANDROID_HOME" >> local.properties
+          export AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          export APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          export ZIPALIGN="$ANDROID_HOME/build-tools/36.0.0/zipalign"
+          test -x "$AAPT" && test -x "$APKSIGNER" && test -x "$ZIPALIGN"
+          cat > "$RUNNER_TEMP/collect_branch_apk.py" <<'PY'
+          import pathlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
+          mode = sys.argv[1]
+          out = pathlib.Path(os.environ["BRANCH_OUTPUT"])
+          expected = {"armeabi-v7a": "Branch-TV-32bit.apk", "arm64-v8a": "Branch-TV-64bit.apk"} if mode == "tv" else {"arm64-v8a": "Branch-Mobile-64bit.apk"}
+          package = "tv.branch.tv.debug" if mode == "tv" else "tv.branch.mobile.debug"
+          found = {}
+          for apk in pathlib.Path("app/build/outputs/apk/full/debug").rglob("*.apk"):
+              with zipfile.ZipFile(apk) as z:
+                  abis = {name.split("/")[1] for name in z.namelist() if name.startswith("lib/") and name.endswith(".so") and len(name.split("/")) > 2}
+              if len(abis) != 1:
+                  continue
+              abi = next(iter(abis))
+              if abi not in expected:
+                  continue
+              if abi in found:
+                  raise RuntimeError(f"Duplicate APK for {mode} {abi}")
+              badging = subprocess.check_output([os.environ["AAPT"], "dump", "badging", str(apk)], text=True)
+              if f"package: name='{package}'" not in badging:
+                  raise RuntimeError(f"Incorrect package for {apk}")
+              cert = subprocess.check_output([os.environ["APKSIGNER"], "verify", "--verbose", "--print-certs", str(apk)], text=True)
+              dest = out / expected[abi]
+              shutil.copy2(apk, dest)
+              alignment = subprocess.run([os.environ["ZIPALIGN"], "-c", "-P", "16", "4", str(dest)], capture_output=True, text=True)
+              with (out / "verification.txt").open("a", encoding="utf-8") as f:
+                  f.write(f"\n{dest.name}\nPackage: {package}\nABI: {abi}\nAPK signature verified\nZIP 16 KB alignment: {'PASS' if alignment.returncode == 0 else 'REVIEW REQUIRED'}\n")
+                  f.write(cert + "\n")
+              found[abi] = dest
+              print(f"Verified {dest.name}: {abi} / {package}")
+          if set(found) != set(expected):
+              raise RuntimeError(f"Expected {expected}; extracted {found}")
+          PY
+          bash ./gradlew :app:assembleFullDebug -PbranchTvOnly=true -PbranchTarget=tv --stacktrace
+          python3 "$RUNNER_TEMP/collect_branch_apk.py" tv
+          rm -rf app/build/outputs/apk/full/debug
+          bash ./gradlew :app:assembleFullDebug -PbranchTvOnly=true -PbranchTarget=mobile -PbranchSingleAbi=arm64-v8a --stacktrace
+          python3 "$RUNNER_TEMP/collect_branch_apk.py" mobile
+          cd "$BRANCH_OUTPUT"
+          sha256sum Branch-TV-32bit.apk Branch-TV-64bit.apk Branch-Mobile-64bit.apk > SHA256SUMS
       - name: Runner diagnostics on failure
         if: failure()
         run: |
@@ -101,9 +242,42 @@ jobs:
           sudo dmesg -T | tail -n 30 || true
       - uses: actions/upload-artifact@v4
         with:
-          name: BranchTV_ARM_Universal_Fast_Test
+          name: Branch-Three-APK-Test
           path: |
-            ${{ runner.temp }}/branch-apk/BranchTV_ARM_Universal_Test.apk
+            ${{ runner.temp }}/branch-apk/Branch-TV-32bit.apk
+            ${{ runner.temp }}/branch-apk/Branch-TV-64bit.apk
+            ${{ runner.temp }}/branch-apk/Branch-Mobile-64bit.apk
             ${{ runner.temp }}/branch-apk/verification.txt
             ${{ runner.temp }}/branch-apk/SHA256SUMS
           if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Branch-Three-APK-Test
+          path: release
+      - name: Verify checksums and publish test pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c SHA256SUMS
+          tag="branch-test-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          cat > notes.md <<'EOF'
+          Branch dedicated APK test release — made by Dhananjay.
+
+          - Branch-TV-32bit.apk: armeabi-v7a, TV mode
+          - Branch-TV-64bit.apk: arm64-v8a, TV mode
+          - Branch-Mobile-64bit.apk: arm64-v8a, mobile mode
+
+          Test-signed APKs, not production release signing. Dedicated onboarding defaults and source Help references are included. Real-device testing, complete provider compatibility and 16 KB native library compatibility remain separate verification tasks. Manual login depends on the account backend's advertised capabilities. A different test signing certificate may require uninstalling the previous test build.
+
+          Verification and SHA-256 checksums included. Source: this repository and the pinned upstream source and patches described by the build workflow.
+          EOF
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Branch — TV 32-bit, TV 64-bit, Mobile 64-bit (Test)" --notes-file notes.md --prerelease Branch-TV-32bit.apk Branch-TV-64bit.apk Branch-Mobile-64bit.apk SHA256SUMS verification.txt
