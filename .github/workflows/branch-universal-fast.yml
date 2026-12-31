@@ -47,6 +47,8 @@ jobs:
           cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
           git -C "$RUNNER_TEMP/branch-source" apply --check "$GITHUB_WORKSPACE/patches/mobile-touch-fix.patch"
           git -C "$RUNNER_TEMP/branch-source" apply "$GITHUB_WORKSPACE/patches/mobile-touch-fix.patch"
+          cp -f "$RUNNER_TEMP/branch-source/app/src/main/res/mipmap-xxhdpi/banner_cinema.png" "$RUNNER_TEMP/branch-source/app/src/main/res/drawable-nodpi/cinema_logo_large.png"
+          cp -f "$RUNNER_TEMP/branch-source/app/src/main/res/mipmap-xxxhdpi/ic_launcher_cinema.png" "$RUNNER_TEMP/branch-source/app/src/main/res/drawable-nodpi/cinema_icon_tile.png"
           sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d; /^org\.gradle\.caching=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
           printf '\norg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC\norg.gradle.workers.max=2\norg.gradle.daemon=false\norg.gradle.caching=true\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
           sed -i 's/ --require-16k//' "$RUNNER_TEMP/branch-source/scripts/cinema_sources/branch_build_universal.sh"
