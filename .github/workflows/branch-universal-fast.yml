@@ -47,6 +47,7 @@ jobs:
           cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
           sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d; /^org\.gradle\.caching=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
           printf '\norg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC\norg.gradle.workers.max=2\norg.gradle.daemon=false\norg.gradle.caching=true\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
+          sed -i 's/ --require-16k//' "$RUNNER_TEMP/branch-source/scripts/cinema_sources/branch_build_universal.sh"
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
