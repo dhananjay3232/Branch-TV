@@ -21,11 +21,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
-          if [ -z "$(swapon --show=NAME --noheadings)" ]; then
-            sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+          if [ ! -e /swapfile-ci ]; then
+            sudo fallocate -l 4G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile-ci
+            sudo mkswap /swapfile-ci
+            sudo swapon /swapfile-ci
           fi
           free -h
           df -h
@@ -45,7 +45,7 @@ jobs:
           git -C "$RUNNER_TEMP/branch-source" apply "$RUNNER_TEMP/branch-update/branch-cinema.patch"
           cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
           sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
-          printf '\norg.gradle.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m\norg.gradle.workers.max=2\norg.gradle.daemon=false\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
+          printf '\norg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC\norg.gradle.workers.max=2\norg.gradle.daemon=false\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
