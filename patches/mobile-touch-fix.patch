@@ -1,0 +1,237 @@
+diff --git a/app/src/main/java/com/nuvio/tv/ui/components/LightweightCard.kt b/app/src/main/java/com/nuvio/tv/ui/components/LightweightCard.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/components/LightweightCard.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/components/LightweightCard.kt
+@@ -9,6 +9,7 @@
+ import androidx.compose.animation.core.tween
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.focusable
++import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.BoxScope
+ import androidx.compose.foundation.layout.Column
+@@ -17,8 +18,10 @@
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.CompositionLocalProvider
+ import androidx.compose.runtime.State
++import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberUpdatedState
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.focus.FocusEventModifierNode
+ import androidx.compose.ui.focus.FocusState
+@@ -38,6 +41,7 @@
+ import androidx.compose.ui.graphics.toArgb
+ import androidx.compose.ui.input.key.KeyEvent
+ import androidx.compose.ui.input.key.KeyInputModifierNode
++import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.layout.Measurable
+ import androidx.compose.ui.layout.MeasureResult
+ import androidx.compose.ui.layout.MeasureScope
+@@ -157,51 +161,51 @@
+     cinemaScale: Float = CinemaTokens.FOCUS_SCALE,
+     cinemaCustomShadow: Boolean = false
+ ): Modifier {
+-    if (cinemaLift) {
+-        val cinemaBridge = remember { LightweightCardFocusBridge() }
+-        return modifier
+-            .then(LightweightCardFocusElement(bridge = cinemaBridge, onClick = onClick))
+-            .focusable(interactionSource = null)
+-            .then(
+-                CinemaCardVisualElement(
+-                    bridge = cinemaBridge,
+-                    shape = shape,
+-                    focusedScale = cinemaScale,
+-                    shadow = when {
+-                        cinemaCustomShadow -> CinemaShadowKind.NONE
+-                        containerColor.alpha == 1f && shape != CircleShape -> {
+-                            if (com.nuvio.tv.ui.theme.CinemaDevice.isLowEnd(androidx.compose.ui.platform.LocalContext.current))
+-                                CinemaShadowKind.FOCUS_ONLY else CinemaShadowKind.CARD
+-                        }
+-                        else -> CinemaShadowKind.SYSTEM
+-                    }
+-                )
+-            )
+-            .background(containerColor, shape)
+-            .graphicsLayer {
+-                this.shape = shape
+-                clip = true
+-            }
+-            .then(contentModifier)
+-    }
+-    val hasEligibleGlow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+-        focusedGlow != Glow.None &&
+-        focusedGlow.elevation > 0.dp
+-    val glowColor: Color
+-    val glowBlurRadiusPx: Float
+-    if (hasEligibleGlow) {
+-        glowColor = if (focusedGlow.elevationColor == MaterialTheme.colorScheme.surface) {
+-            MaterialTheme.colorScheme.surfaceColorAtElevation(focusedGlow.elevation)
++    val currentOnClick by rememberUpdatedState(onClick)
++    val bridge = remember { LightweightCardFocusBridge() }
++    val visualElement: Modifier = if (cinemaLift) {
++        CinemaCardVisualElement(
++            bridge = bridge,
++            shape = shape,
++            focusedScale = cinemaScale,
++            shadow = when {
++                cinemaCustomShadow -> CinemaShadowKind.NONE
++                containerColor.alpha == 1f && shape != CircleShape -> {
++                    if (com.nuvio.tv.ui.theme.CinemaDevice.isLowEnd(androidx.compose.ui.platform.LocalContext.current))
++                        CinemaShadowKind.FOCUS_ONLY else CinemaShadowKind.CARD
++                }
++                else -> CinemaShadowKind.SYSTEM
++            }
++        )
++    } else {
++        val hasEligibleGlow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
++            focusedGlow != Glow.None &&
++            focusedGlow.elevation > 0.dp
++        val glowColor: Color
++        val glowBlurRadiusPx: Float
++        if (hasEligibleGlow) {
++            glowColor = if (focusedGlow.elevationColor == MaterialTheme.colorScheme.surface) {
++                MaterialTheme.colorScheme.surfaceColorAtElevation(focusedGlow.elevation)
++            } else {
++                focusedGlow.elevationColor
++            }
++            glowBlurRadiusPx = with(LocalDensity.current) { focusedGlow.elevation.toPx() }
+         } else {
+-            focusedGlow.elevationColor
+-        }
+-        glowBlurRadiusPx = with(LocalDensity.current) { focusedGlow.elevation.toPx() }
+-    } else {
+-        glowColor = Color.Transparent
+-        glowBlurRadiusPx = 0f
+-    }
+-
+-    val bridge = remember { LightweightCardFocusBridge() }
++            glowColor = Color.Transparent
++            glowBlurRadiusPx = 0f
++        }
++
++        LightweightCardVisualElement(
++            bridge = bridge,
++            shape = shape,
++            focusedBorder = focusedBorder,
++            hasEligibleGlow = hasEligibleGlow,
++            glowBlurRadiusPx = glowBlurRadiusPx,
++            glowColor = glowColor,
++            focusedScale = focusedScale,
++            suppressFocusChrome = suppressFocusChrome
++        )
++    }
+ 
+     return modifier
+         .then(
+@@ -211,18 +215,20 @@
+             )
+         )
+         .focusable(interactionSource = null)
+-        .then(
+-            LightweightCardVisualElement(
+-                bridge = bridge,
+-                shape = shape,
+-                focusedBorder = focusedBorder,
+-                hasEligibleGlow = hasEligibleGlow,
+-                glowBlurRadiusPx = glowBlurRadiusPx,
+-                glowColor = glowColor,
+-                focusedScale = focusedScale,
+-                suppressFocusChrome = suppressFocusChrome
++        .pointerInput(bridge) {
++            detectTapGestures(
++                onPress = {
++                    bridge.updatePressed(true)
++                    try {
++                        tryAwaitRelease()
++                    } finally {
++                        bridge.updatePressed(false)
++                    }
++                },
++                onTap = { currentOnClick() }
+             )
+-        )
++        }
++        .then(visualElement)
+         .background(containerColor, shape)
+         .graphicsLayer {
+             this.shape = shape
+diff --git a/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt b/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt
+@@ -14,6 +14,7 @@
+ import androidx.compose.animation.core.tween
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.focusable
++import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+@@ -53,6 +54,7 @@
+ import androidx.compose.ui.input.key.key
+ import androidx.compose.ui.input.key.onPreviewKeyEvent
+ import androidx.compose.ui.input.key.type
++import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.platform.LocalConfiguration
+ import androidx.compose.ui.platform.LocalContext
+@@ -165,6 +167,12 @@
+                 isFocused = it.hasFocus || it.isFocused
+             }
+             .focusable()
++            .pointerInput(Unit) {
++                detectTapGestures {
++                    val item = items.getOrNull(resolveHeroActiveIndex(activeIndex, items.size)) ?: return@detectTapGestures
++                    currentOnItemClick(item)
++                }
++            }
+             .semantics {
+                 role = Role.Button
+                 contentDescription = items.getOrNull(safeActiveIndex)?.name.orEmpty()
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/home/cinema/CinemaHomeRows.kt b/app/src/main/java/com/nuvio/tv/ui/screens/home/cinema/CinemaHomeRows.kt
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/home/cinema/CinemaHomeRows.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/home/cinema/CinemaHomeRows.kt
+@@ -10,6 +10,7 @@
+ import androidx.compose.foundation.focusable
+ import androidx.compose.foundation.gestures.BringIntoViewSpec
+ import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
++import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+@@ -54,6 +55,7 @@
+ import androidx.compose.ui.graphics.CompositingStrategy
+ import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.input.key.onKeyEvent
++import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalDensity
+@@ -571,6 +573,7 @@
+ ) {
+     var focused by remember { mutableStateOf(false) }
+     var pressed by remember { mutableStateOf(false) }
++    val currentOnBrowse by rememberUpdatedState(onBrowse)
+     val label = stringResource(R.string.cinema_banner_browse)
+     val headline = stringResource(R.string.cinema_banner_title)
+     Box(
+@@ -602,6 +605,19 @@
+                 }
+             }
+             .focusable()
++            .pointerInput(Unit) {
++                detectTapGestures(
++                    onPress = {
++                        pressed = true
++                        try {
++                            tryAwaitRelease()
++                        } finally {
++                            pressed = false
++                        }
++                    },
++                    onTap = { currentOnBrowse() }
++                )
++            }
+             .semantics {
+                 role = Role.Button
+                 contentDescription = "$headline $label"
