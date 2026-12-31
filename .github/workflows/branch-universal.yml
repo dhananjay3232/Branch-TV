@@ -17,6 +17,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Prepare runner disk and swap
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          if [ -z "$(swapon --show=NAME --noheadings)" ]; then
+            sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          free -h
+          df -h
       - name: Reconstruct pinned Branch TV source
         run: |
           set -euo pipefail
@@ -32,13 +44,19 @@ jobs:
           git -C "$RUNNER_TEMP/branch-source" apply --check "$RUNNER_TEMP/branch-update/branch-cinema.patch"
           git -C "$RUNNER_TEMP/branch-source" apply "$RUNNER_TEMP/branch-update/branch-cinema.patch"
           cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
+          sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
+          printf '\norg.gradle.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m\norg.gradle.workers.max=2\norg.gradle.daemon=false\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
           packages: ''
       - name: Install pinned Android toolchain
         run: |
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1" "platform-tools" "cmdline-tools;latest"
+          pkgs=("platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1" "platform-tools")
+          if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" ]; then
+            pkgs+=("cmdline-tools;latest")
+          fi
+          sdkmanager --install "${pkgs[@]}"
       - name: Audit test and prepare native runtime
         run: |
           cd "$RUNNER_TEMP/branch-source"
@@ -51,6 +69,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/branch-source"
           bash scripts/cinema_sources/branch_build_universal.sh "$RUNNER_TEMP/branch-apk" "$RUNNER_TEMP/branch-rust/native-rust-prebuilt"
+      - name: Runner diagnostics on failure
+        if: failure()
+        run: |
+          free -h || true
+          df -h || true
+          sudo dmesg -T | tail -n 30 || true
       - uses: actions/upload-artifact@v4
         with:
           name: BranchTV_ARM_Universal_Test
