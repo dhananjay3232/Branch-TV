@@ -32,9 +32,12 @@ jobs:
           git -C "$RUNNER_TEMP/branch-source" apply --check "$RUNNER_TEMP/branch-update/branch-cinema.patch"
           git -C "$RUNNER_TEMP/branch-source" apply "$RUNNER_TEMP/branch-update/branch-cinema.patch"
           cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
       - name: Install pinned Android toolchain
         run: |
-          sdkmanager --licenses < <(yes)
           sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1" "platform-tools" "cmdline-tools;latest"
       - name: Audit test and prepare native runtime
         run: |
