@@ -1,5 +1,10 @@
 # Branch TV
 
-Private Android build repository for the Branch TV project. The build source is the pinned upstream NuvioTV-Cinema GPLv3 revision plus the cumulative Branch TV update and build scripts. 
+Private Android build repository for Branch TV. The workflow reconstructs the pinned GPLv3 upstream NuvioTV-Cinema source revision and applies the cumulative Branch TV source update (stored in checksum-verified binary chunks under `payload/`). It builds a standalone ARMv7 + ARM64 test-signed APK.
 
-The ARM Universal test APK workflow is being prepared. It will produce a test-signed standalone ARMv7 + ARM64 APK only if compilation and verification succeed. Android device compatibility still requires testing. No production signing credentials are stored here.
+## Build APK
+1. Open **Actions → Branch TV Universal APK**.
+2. Select **Run workflow** on main.
+3. When the run succeeds, download **BranchTV_ARM_Universal_Test** from Artifacts.
+
+The APK must pass manifest, architecture, native-library, signature and ELF-alignment checks. Actual original-provider, Android Mobile/TV, and low-memory device compatibility still need real testing. No production signing credentials stored here. See CONTRIBUTORS.md for project credits.
