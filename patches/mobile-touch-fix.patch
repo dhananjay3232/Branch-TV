@@ -1,12 +1,12 @@
 diff --git a/app/src/debug/res/values/strings.xml b/app/src/debug/res/values/strings.xml
-index f4a6336..10d7c1c 100644
+index f4a6336..0acc33e 100644
 --- a/app/src/debug/res/values/strings.xml
 +++ b/app/src/debug/res/values/strings.xml
 @@ -1,3 +1,4 @@
  <resources>
 -    <string name="app_name">Nuvio Debug</string>
 +    <string name="app_name">Branch</string>
-+    <string name="about_made_with_love">Made by Dhananjay Dube</string>
++    <string name="about_made_with_love">Made by Dhananjay</string>
  </resources>
 diff --git a/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt b/app/src/main/java/com/nuvio/tv/ui/components/HeroCarousel.kt
 index 605244d..a95b5a5 100644
