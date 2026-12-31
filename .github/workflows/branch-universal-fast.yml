@@ -89,8 +89,27 @@ jobs:
           val branchSingleAbi = providers.gradleProperty("branchSingleAbi").orNull
           require(branchSingleAbi == null || branchSingleAbi in setOf("armeabi-v7a", "arm64-v8a"))''')
           change(g, 'applicationId = "tv.branch.tv"', 'applicationId = if (branchTarget == "mobile") "tv.branch.mobile" else "tv.branch.tv"\n        buildConfigField("String", "BRANCH_TARGET", "\\"$branchTarget\\"")')
-          change(g, 'if (branchTvOnly || branchArmUniversal) {', 'if (branchSingleAbi != null) {\n                include(requireNotNull(branchSingleAbi))\n            } else if (branchTvOnly || branchArmUniversal) {')
-          change(g, 'isUniversalApk = !branchTvOnly', 'isUniversalApk = !branchTvOnly && branchSingleAbi == null')
+          # The pinned source has evolved: replace the ABI splits block as a unit.
+          gradle = g.read_text(encoding="utf-8")
+          split_pattern = re.compile(r"(?ms)^    splits\s*\{\s*\n        abi\s*\{.*?^        \}[ \t]*\n    \}")
+          replacement = '''    splits {
+                  abi {
+                      isEnable = !buildingAppBundle
+                      reset()
+                      if (branchSingleAbi != null) {
+                          include(requireNotNull(branchSingleAbi))
+                      } else if (branchTvOnly || branchArmUniversal) {
+                          include("armeabi-v7a", "arm64-v8a")
+                      } else {
+                          include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+                      }
+                      isUniversalApk = !branchTvOnly && branchSingleAbi == null
+                  }
+              }'''
+          gradle, count = split_pattern.subn(lambda _: replacement, gradle)
+          if count != 1:
+              raise RuntimeError(f"Expected one ABI splits block; found {count}")
+          g.write_text(gradle, encoding="utf-8")
           change(g, 'variant.applicationId.set(if (isPlaystore) "tv.branch.tv.playstore.debug" else "tv.branch.tv.debug")', 'variant.applicationId.set(if (isPlaystore) "tv.branch.tv.playstore.debug" else if (branchTarget == "mobile") "tv.branch.mobile.debug" else "tv.branch.tv.debug")')
 
           change(src / "data/local/AppOnboardingDataStore.kt",
