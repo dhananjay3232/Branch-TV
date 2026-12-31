@@ -80,7 +80,7 @@ jobs:
         with:
           name: BranchTV_ARM_Universal_Fast_Test
           path: |
-            ${{ runner.temp }}/branch-apk/BranchTV_ARM_Universal_Fast_Test.apk
+            ${{ runner.temp }}/branch-apk/BranchTV_ARM_Universal_Test.apk
             ${{ runner.temp }}/branch-apk/verification.txt
             ${{ runner.temp }}/branch-apk/SHA256SUMS
           if-no-files-found: error
