@@ -580,6 +580,10 @@ class BranchMobileHost(context: Context) {
     gradle=m/'androidApp/build.gradle.kts'
     change(gradle,'applicationId = "com.nuvio.media"','applicationId = "tv.branch.mobile"')
     change(gradle,'variant.applicationId.set("com.nuviodebug.com")','variant.applicationId.set("tv.branch.mobile.debug")')
+    # Debug builds do not enable the upstream release-only ABI splits. Filter the app
+    # itself, not just branchEngine; exclude non-ARM64 prebuilt AAR/Usenet JNI entries.
+    change(gradle,'applicationId = "tv.branch.mobile"','applicationId = "tv.branch.mobile"\n        ndk { abiFilters += "arm64-v8a" }')
+    change(gradle,'            useLegacyPackaging = true','            useLegacyPackaging = true\n            excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")')
     change(gradle,'include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")','include("arm64-v8a")')
     change(gradle,'abis = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")','abis = listOf("arm64-v8a")')
     change(gradle,'namespace = "com.nuvio.android"','namespace = "com.nuvio.android"\n    ndkVersion = "29.0.14206865"')
