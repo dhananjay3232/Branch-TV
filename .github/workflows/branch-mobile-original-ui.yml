@@ -1,11 +1,14 @@
 name: Branch Mobile - Original UI Port
 on:
+  push:
+    branches: [main]
+    paths: ['mobile-ui-port/direct-base.py', '.github/workflows/branch-mobile-original-ui.yml']
   workflow_dispatch:
     inputs:
       mode:
         description: 'Audit pinned original UI or compile the integrated port'
         type: choice
-        options: [audit, build]
+        options: [audit, build, direct-verify]
         default: audit
       publish:
         description: 'Publish only after UI/device review and permanent APK signing'
@@ -22,6 +25,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   reference-audit:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'direct-verify'
     name: Audit original mobile UI source
     runs-on: ubuntu-latest
     steps:
@@ -663,3 +667,86 @@ jobs:
           Original mobile UI port, FR-Badges and Giant Engine retained. Browser-based login remains; direct email/password depends on the configured server. Physical-device testing is separate from compilation and signing verification.
           EOF
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Branch Mobile Build ${GITHUB_RUN_ID}" --notes-file notes.md --prerelease "$apk" SHA256SUMS verification.txt
+  direct-mobile-verify:
+    if: (github.event_name == 'push' && contains(github.event.head_commit.message, '[branch-direct-verify]')) || (github.event_name == 'workflow_dispatch' && inputs.mode == 'direct-verify' && !inputs.publish)
+    name: Verify original mobile base with Branch engine (unreleased)
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: luqmanfadlli/NuvioMobile-Enhanced
+          ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          path: mobile-base
+          persist-credentials: false
+          lfs: true
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Install mobile base Android toolchain
+        run: |
+          set -euo pipefail
+          sdkmanager --install 'platforms;android-37' 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1' 'platform-tools'
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+      - name: Reconstruct existing Branch source and native runtime
+        run: |
+          set -euo pipefail
+          cat payload/part-* > "$RUNNER_TEMP/branch-update.tar.gz"
+          echo "cd71639285cc6b84ac309d799a32f02466feb2766bed7cc27856ad3d31bbf6b5  $RUNNER_TEMP/branch-update.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/branch-update" "$RUNNER_TEMP/branch-source"
+          tar -xzf "$RUNNER_TEMP/branch-update.tar.gz" -C "$RUNNER_TEMP/branch-update"
+          git -C "$RUNNER_TEMP/branch-source" init
+          git -C "$RUNNER_TEMP/branch-source" remote add origin https://github.com/gadgetcue/NuvioTV-Cinema.git
+          git -C "$RUNNER_TEMP/branch-source" fetch --depth=1 origin c2e9d36075b2756ee08bafc6c1bf9cf9419ba129
+          git -C "$RUNNER_TEMP/branch-source" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/branch-source" apply --check "$RUNNER_TEMP/branch-update/branch-cinema.patch"
+          git -C "$RUNNER_TEMP/branch-source" apply "$RUNNER_TEMP/branch-update/branch-cinema.patch"
+          cp -a "$RUNNER_TEMP/branch-update/overlays/." "$RUNNER_TEMP/branch-source/"
+          cargo build --locked --release --offline --manifest-path "$RUNNER_TEMP/branch-source/app/src/main/cpp/branch_native/rust/Cargo.toml" --target-dir "$RUNNER_TEMP/branch-cargo" --target aarch64-linux-android
+          mkdir -p "$RUNNER_TEMP/branch-rust/arm64-v8a"
+          cp "$RUNNER_TEMP/branch-cargo/aarch64-linux-android/release/libbranch_provider_rust.a" "$RUNNER_TEMP/branch-rust/arm64-v8a/"
+      - name: Integrate Branch into original mobile source
+        run: |
+          set -euo pipefail
+          test "$(git -C mobile-base rev-parse HEAD)" = cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          base=https://raw.githubusercontent.com/farizmohd70/FR-Badges/58f574e9a34d402d423fc6d344c3b2bd777b42ae
+          curl --fail --silent --show-error --location --retry 3 "$base/badges-minimal.json" -o "$RUNNER_TEMP/badges-minimal.json"
+          curl --fail --silent --show-error --location --retry 3 "$base/LICENSE" -o "$RUNNER_TEMP/FR-Badges-LICENSE.txt"
+          python3 mobile-ui-port/direct-base.py --branch-source "$RUNNER_TEMP/branch-source" --mobile-source mobile-base --rust-static-root "$RUNNER_TEMP/branch-rust" --badges "$RUNNER_TEMP/badges-minimal.json" --badges-license "$RUNNER_TEMP/FR-Badges-LICENSE.txt"
+      - name: Compile mobile application for diagnostics only
+        working-directory: mobile-base
+        run: |
+          set -euo pipefail
+          # Diagnostic version only. No published update or claim of signing compatibility.
+          bash ./gradlew :androidApp:assembleFullDebug -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=2 --stacktrace
+          python3 - <<'PY'
+          import os, pathlib, shutil, subprocess, zipfile
+          files=list(pathlib.Path('androidApp/build/outputs/apk/full/debug').rglob('*.apk'))
+          assert len(files)==1,files
+          with zipfile.ZipFile(files[0]) as z:
+              libs={p.split('/')[1] for p in z.namelist() if p.startswith('lib/') and p.endswith('.so')}
+              assert libs=={'arm64-v8a'},libs
+              assert 'lib/arm64-v8a/libbranch_native_provider.so' in z.namelist()
+          aapt=pathlib.Path(os.environ['ANDROID_HOME'])/'build-tools/37.0.0/aapt'
+          meta=subprocess.check_output([str(aapt),'dump','badging',str(files[0])],text=True)
+          assert "package: name='tv.branch.mobile.debug'" in meta
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'branch-direct-diagnostic'; out.mkdir()
+          # Only verification report is retained. Incomplete unsigned APK is never offered as an update.
+          (out/'verification.txt').write_text('Mobile base compiled for arm64-v8a with Branch native library.\nNot a release or proof of full provider/UI compatibility.\n'+meta)
+          shutil.copy2('branch-source-inventory.json',out/'branch-source-inventory.json')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Branch-Mobile-Direct-Compile-Diagnostics
+          path: ${{ runner.temp }}/branch-direct-diagnostic
+          if-no-files-found: error
