@@ -242,6 +242,7 @@ jobs:
           meta = subprocess.check_output([str(aapt), 'dump', 'badging', str(files[0])], text=True)
           assert "package: name='tv.branch.mobile.debug'" in meta
           out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'branch-direct-diagnostic'; out.mkdir()
+          shutil.copy2(files[0], out / 'Branch-Mobile-Direct-UNRELEASED.apk')
           (out / 'verification.txt').write_text('Mobile base compiled for arm64-v8a with Branch native library.\nNot a release or proof of full provider/UI compatibility.\n' + meta)
           shutil.copy2('branch-source-inventory.json', out / 'branch-source-inventory.json')
           PY
