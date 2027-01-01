@@ -564,7 +564,9 @@ class BranchMobileHost(context: Context) {
     }
 }
 ''')
-    settings=m/'settings.gradle.kts'; settings.write_text(settings.read_text()+'\ninclude(":branchEngine")\n')
+    settings=m/'settings.gradle.kts'
+    change(settings,'rootProject.name = "Nuvio"','rootProject.name = "Branch-Mobile"')
+    settings.write_text(settings.read_text()+'\ninclude(":branchEngine")\n')
     change(m/'composeApp/build.gradle.kts','implementation("com.squareup.okhttp3:okhttp:4.12.0")','implementation("com.squareup.okhttp3:okhttp:4.12.0")\n                implementation(project(":branchEngine"))')
     # Original mobile views, routes, player and resources are untouched.
     android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
