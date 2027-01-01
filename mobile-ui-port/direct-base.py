@@ -12,6 +12,410 @@ def change(p, old, new):
     assert s.count(old)==1, (str(p),old[:100],s.count(old))
     p.write_text(s.replace(old,new,1),encoding='utf-8')
 
+def integrate_remaining(m):
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
+    ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+    # Hook the original app's existing badge importer, keeping user-edited rules intact.
+    badge=common/'features/streams/StreamBadgeSettingsRepository.kt'
+    change(badge,'val storedRules = parseStreamBadgeRules(StreamBadgeSettingsStorage.loadStreamBadgeRules())','val storedPayload = StreamBadgeSettingsStorage.loadStreamBadgeRules()\n        val storedRules = parseStreamBadgeRules(storedPayload)')
+    change(badge,'streamBadgeRules = storedRules ?: legacyRules ?: StreamBadgeRules()','''streamBadgeRules = storedRules ?: legacyRules ?: StreamBadgeRules()
+        // A deleted preset is persisted as an empty string; never re-add it on the next launch.
+        if (storedPayload == null && legacyRules == null) {
+            val payload = branchDefaultBadgePreset()
+            if (payload != null) {
+                val bundled = runCatching { StreamBadgeRulesParser.parse(
+                    sourceUrl = "https://raw.githubusercontent.com/farizmohd70/FR-Badges/58f574e9a34d402d423fc6d344c3b2bd777b42ae/badges-minimal.json",
+                    payload = payload,
+                ) }.getOrNull()
+                if (bundled != null) {
+                    streamBadgeRules = StreamBadgeRules().upsert(bundled, activate = true)
+                    saveStreamBadgeRules()
+                }
+            }
+        }''')
+    # KMP platform boundaries: Android gets Branch's engine; iOS retains its own original flow.
+    def put(root, rel, body):
+        p=root/rel; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(body,encoding='utf-8')
+    put(common,'features/streams/BranchDefaultBadgePreset.kt','''package com.nuvio.app.features.streams
+internal expect fun branchDefaultBadgePreset(): String?
+''')
+    put(android,'features/streams/BranchDefaultBadgePreset.kt','''package com.nuvio.app.features.streams
+import com.nuvio.app.core.network.BranchMobileRuntime
+internal actual fun branchDefaultBadgePreset(): String? = BranchMobileRuntime.badgePreset()
+''')
+    put(ios,'features/streams/BranchDefaultBadgePreset.kt','''package com.nuvio.app.features.streams
+internal actual fun branchDefaultBadgePreset(): String? = null
+''')
+    put(common,'features/addons/BranchSourceBridge.kt','''package com.nuvio.app.features.addons
+internal expect fun branchSourceFormats(): List<Pair<String, String>>
+internal expect suspend fun installBranchSource(format: String, input: String): AddAddonResult
+internal expect fun removeBranchSource(manifestUrl: String)
+internal expect fun removeBranchProfile(profileIndex: Int)
+''')
+    put(android,'features/addons/BranchSourceBridge.kt','''package com.nuvio.app.features.addons
+import com.nuvio.app.core.network.BranchMobileRuntime
+import com.nuvio.tv.core.universal.BranchNativeFormat
+internal actual fun branchSourceFormats(): List<Pair<String, String>> = BranchNativeFormat.entries.mapNotNull { f -> f.importFormat?.let { f.key to it.label } }
+internal actual suspend fun installBranchSource(format: String, input: String): AddAddonResult = BranchMobileRuntime.install(format,input)
+internal actual fun removeBranchSource(manifestUrl: String) = BranchMobileRuntime.remove(manifestUrl)
+internal actual fun removeBranchProfile(profileIndex: Int) = BranchMobileRuntime.removeProfile(profileIndex)
+''')
+    put(ios,'features/addons/BranchSourceBridge.kt','''package com.nuvio.app.features.addons
+internal actual fun branchSourceFormats(): List<Pair<String, String>> = emptyList()
+internal actual suspend fun installBranchSource(format: String, input: String): AddAddonResult = AddAddonResult.Error("Android source runtime required")
+internal actual fun removeBranchSource(manifestUrl: String) = Unit
+internal actual fun removeBranchProfile(profileIndex: Int) = Unit
+''')
+    screen=common/'features/addons/AddonsScreen.kt'
+    change(screen,'var addonUrl by rememberSaveable { mutableStateOf("") }','''var addonUrl by rememberSaveable { mutableStateOf("") }
+    var branchFormat by rememberSaveable { mutableStateOf("") }''')
+    change(screen,'            addonUrl = addonUrl,\n            formMessage = formMessage,','''            addonUrl = addonUrl,
+            branchFormat = branchFormat,
+            onBranchFormatChange = { branchFormat = it },
+            formMessage = formMessage,''')
+    change(screen,'val result = AddonRepository.addAddon(requestedUrl)','''val result = if (branchFormat.isEmpty()) AddonRepository.addAddon(requestedUrl)
+                    else installBranchSource(branchFormat, requestedUrl)''')
+    change(screen,'private fun AddAddonCard(\n    addonUrl: String,','''private fun AddAddonCard(
+    addonUrl: String,
+    branchFormat: String,
+    onBranchFormatChange: (String) -> Unit,''')
+    change(screen,'    NuvioSurfaceCard {\n        NuvioInputField(\n            value = addonUrl,','''    NuvioSurfaceCard {
+        val formats = branchSourceFormats()
+        if (formats.isNotEmpty()) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                androidx.compose.material3.TextButton(onClick = { expanded = true }) {
+                    Text(formats.firstOrNull { it.first == branchFormat }?.second ?: "Add-on URL")
+                }
+                androidx.compose.material3.DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    androidx.compose.material3.DropdownMenuItem(text = { Text("Add-on URL") }, onClick = { onBranchFormatChange(""); expanded = false })
+                    formats.forEach { (key, label) ->
+                        androidx.compose.material3.DropdownMenuItem(text = { Text(label) }, onClick = { onBranchFormatChange(key); expanded = false })
+                    }
+                }
+            }
+        }
+        NuvioInputField(
+            value = addonUrl,''')
+    repo=common/'features/addons/AddonRepository.kt'
+    change(repo,'        edited(AddonEdit.Remove(manifestUrl))','        edited(AddonEdit.Remove(manifestUrl))\n        removeBranchSource(manifestUrl)')
+    # Clean only the account-scoped Branch profile actually being deleted by the upstream app.
+    profile=common/'features/profiles/ProfileRepository.kt'
+    s=profile.read_text(); anchor='ServerRepository.removeProfile(profileIndex)'; assert s.count(anchor)==2, s.count(anchor)
+    s=s.replace(anchor,anchor+'\n            com.nuvio.app.features.addons.removeBranchProfile(profileIndex)'); profile.write_text(s)
+    # Android host: use account+profile isolation, not bare profile indexes which can repeat on account switch.
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    runtime.write_text('''package com.nuvio.app.core.network
+import android.content.Context
+import android.content.SharedPreferences
+import com.nuvio.tv.core.universal.BranchMobileHost
+import com.nuvio.tv.core.universal.BranchNativeFormat
+import com.nuvio.app.features.profiles.ProfileRepository
+import com.nuvio.app.features.addons.AddonRepository
+import com.nuvio.app.features.addons.AddAddonResult
+import com.nuvio.app.core.auth.AuthRepository
+import com.nuvio.app.core.auth.AuthState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Interceptor
+import okhttp3.Response
+import okhttp3.Protocol
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+internal object BranchMobileRuntime {
+    @Volatile private var host: BranchMobileHost? = null
+    @Volatile private var app: Context? = null
+    private val installMutex = Mutex()
+    private val pending = ConcurrentHashMap<String,Int>()
+    fun initialize(context: Context) { synchronized(this) {
+        if (host == null) { app = context.applicationContext; host = BranchMobileHost(context) }
+    } }
+    private fun prefs(): SharedPreferences? = app?.getSharedPreferences("branch_mobile_profile_map_v1",Context.MODE_PRIVATE)
+    private fun account(): String? = (AuthRepository.state.value as? AuthState.Authenticated)?.userId?.takeIf { it.isNotBlank() }
+    private fun profileKey(account: String, index: Int) = "profile." + MessageDigest.getInstance("SHA-256").digest("$account:$index".toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun scopedProfile(index: Int, create: Boolean): Int? = synchronized(this) {
+        val account = account() ?: return@synchronized null
+        val prefs = prefs() ?: return@synchronized null
+        val key = profileKey(account,index)
+        val existing = prefs.getInt(key,0)
+        if (existing > 0) return@synchronized existing
+        if (!create) return@synchronized null
+        val next = prefs.getInt("next",100000)
+        if (next < 100000 || next == Int.MAX_VALUE) return@synchronized null
+        if (prefs.edit().putInt(key,next).putInt("next",next+1).commit()) next else null
+    }
+    private fun profile(create: Boolean = false): Int? = ProfileRepository.state.value.activeProfile?.let { scopedProfile(if (it.usesPrimaryAddons) 1 else it.profileIndex,create) }
+    private fun registered(base: String) = AddonRepository.uiState.value.addons.any { it.enabled && it.manifestUrl.trimEnd('/') == "$base/manifest.json" }
+    private fun allowed(profileId: Int, base: String): Boolean = profile() == profileId && (pending[base] == profileId || registered(base))
+    fun badgePreset(): String? = app?.let { context -> runCatching { context.assets.open("branch/branch_fr_badges.json").bufferedReader().use { it.readText() }.replace("/farizmohd70/FR-Badges/main/","/farizmohd70/FR-Badges/58f574e9a34d402d423fc6d344c3b2bd777b42ae/") }.getOrNull() }
+    suspend fun install(format: String, input: String): AddAddonResult = installMutex.withLock {
+        val engine = host ?: return@withLock AddAddonResult.Error("Branch Giant Engine not ready")
+        val native = BranchNativeFormat.find(format)?.takeIf { it.importFormat != null } ?: return@withLock AddAddonResult.Error("Unsupported source format")
+        val active = ProfileRepository.state.value.activeProfile ?: return@withLock AddAddonResult.Error("Choose a profile first")
+        if (active.profileIndex != 1 && active.usesPrimaryAddons) return@withLock AddAddonResult.Error("Install from the primary profile")
+        val id = profile(true) ?: return@withLock AddAddonResult.Error("Sign in and select a profile first")
+        var base: String? = null
+        var keep = false
+        try {
+            // Keep the generated source identity available even if the requesting coroutine is cancelled.
+            base = withContext(Dispatchers.IO + NonCancellable) { engine.install(id,native,input.trim()) }
+            val source = base ?: return@withLock AddAddonResult.Error("Source installation failed")
+            if (profile()!=id) return@withLock AddAddonResult.Error("Profile changed during installation")
+            if (AddonRepository.uiState.value.addons.any { it.manifestUrl.trimEnd('/') == "$source/manifest.json" }) {
+                keep = true
+                return@withLock AddAddonResult.Error("Already installed")
+            }
+            pending[source] = id
+            val result = AddonRepository.addAddon("$source/manifest.json")
+            keep = result is AddAddonResult.Success
+            result
+        } catch (error: CancellationException) { throw error }
+        catch (_: Exception) { AddAddonResult.Error("Branch source validation or installation failed") }
+        finally {
+            base?.let { source ->
+                pending.remove(source,id)
+                if (!keep && profile()==id && !registered(source)) withContext(Dispatchers.IO + NonCancellable) { runCatching { engine.remove(id,source) } }
+            }
+        }
+    }
+    fun remove(manifestUrl: String) {
+        if (!manifestUrl.startsWith("https://branch-local.invalid/")) return
+        val id=profile() ?: return
+        runCatching { host?.remove(id,manifestUrl.removeSuffix("/manifest.json")) }
+    }
+    fun removeProfile(index: Int) {
+        val id=scopedProfile(index,false) ?: return
+        val engine=host ?: return
+        runCatching { engine.removeProfile(id) }.onSuccess {
+            account()?.let { owner -> prefs()?.edit()?.remove(profileKey(owner,index))?.commit() }
+        }
+    }
+    val interceptor = Interceptor { chain ->
+        if (chain.request().url.host != "branch-local.invalid") chain.proceed(chain.request()) else {
+            val engine = host
+            if (engine == null) Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503).message("Branch engine not ready").body("{}".toResponseBody()).build()
+            else engine.interceptor({ profile() },::allowed).intercept(chain)
+        }
+    }
+}
+''')
+
+
+def integrate_signed(m):
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'; android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'; ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+    host=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal/BranchMobileHost.kt'
+    change(host,'    fun runtimeCapabilities() = engine.runtimeCapabilities()','''    data class SignedPreview(val token: String, val details: String)
+    private var signedReview: Pair<String,BranchPluginReview>? = null
+    @Synchronized fun clearReview() { signedReview = null }
+    @Synchronized fun prepareSigned(profile: Int, url: String, key: String, fingerprint: String, active: () -> Boolean): SignedPreview {
+        signedReview = null
+        val review = engine.prepareSignedPackage(profile,engine.downloadSignedPackage(url),key,fingerprint,url,active)
+        val token = java.util.UUID.randomUUID().toString()
+        signedReview = token to review
+        val manifest = review.manifest
+        return SignedPreview(token, listOf(
+            "Provider: ${manifest.providerId}  ${manifest.version}",
+            "Runtime: ${manifest.runtime.label}",
+            "Format: ${manifest.format.key}",
+            "Signer fingerprint: ${review.fingerprint}",
+            "New signer: ${review.newSigner}",
+            "Operations: ${manifest.operations.joinToString()}",
+            "Allowed origins: ${manifest.origins.joinToString()}"
+        ).joinToString("\\n"))
+    }
+    suspend fun approveSigned(profile: Int, token: String, active: () -> Boolean, register: suspend (String) -> Boolean): Boolean {
+        val review = synchronized(this) {
+            val current = signedReview
+            if (current == null || current.first != token || current.second.profile != profile) null
+            else { signedReview = null; current.second }
+        } ?: return false
+        return engine.approveSignedPackage(review,false,active,register).state == BranchPluginInstallState.REGISTERED
+    }
+    fun runtimeCapabilities() = engine.runtimeCapabilities()''')
+    bridge=common/'features/addons/BranchSourceBridge.kt'
+    with bridge.open('a') as f:f.write('''
+internal data class BranchSignedReview(val token: String, val details: String)
+internal expect suspend fun previewBranchSigned(url: String, key: String, fingerprint: String): BranchSignedReview
+internal expect suspend fun approveBranchSigned(token: String): AddAddonResult
+internal expect fun cancelBranchSigned()
+''')
+    bridge=android/'features/addons/BranchSourceBridge.kt'
+    with bridge.open('a') as f:f.write('''
+internal actual suspend fun previewBranchSigned(url: String, key: String, fingerprint: String): BranchSignedReview = BranchMobileRuntime.previewSigned(url,key,fingerprint)
+internal actual suspend fun approveBranchSigned(token: String): AddAddonResult = BranchMobileRuntime.approveSigned(token)
+internal actual fun cancelBranchSigned() = BranchMobileRuntime.cancelSigned()
+''')
+    bridge=ios/'features/addons/BranchSourceBridge.kt'
+    with bridge.open('a') as f:f.write('''
+internal actual suspend fun previewBranchSigned(url: String, key: String, fingerprint: String): BranchSignedReview = error("Android source runtime required")
+internal actual suspend fun approveBranchSigned(token: String): AddAddonResult = AddAddonResult.Error("Android source runtime required")
+internal actual fun cancelBranchSigned() = Unit
+''')
+    bridge=android/'features/addons/BranchSourceBridge.kt'
+    change(bridge,'BranchNativeFormat.entries.mapNotNull { f -> f.importFormat?.let { f.key to it.label } }','BranchNativeFormat.entries.mapNotNull { f -> f.importFormat?.let { f.key to it.label } } + ("branch-signed" to "Signed Branch plugin (.branchpkg)")')
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(runtime,'import com.nuvio.app.features.addons.AddAddonResult','import com.nuvio.app.features.addons.AddAddonResult\nimport com.nuvio.app.features.addons.BranchSignedReview')
+    change(runtime,'    fun remove(manifestUrl: String) {','''    suspend fun previewSigned(url: String, key: String, fingerprint: String): BranchSignedReview = installMutex.withLock {
+        val engine = host ?: error("Branch Giant Engine not ready")
+        val active = ProfileRepository.state.value.activeProfile ?: error("Choose a profile first")
+        require(active.profileIndex == 1 || !active.usesPrimaryAddons) { "Install from the primary profile" }
+        val id = profile(true) ?: error("Choose a profile first")
+        val review = withContext(Dispatchers.IO) { engine.prepareSigned(id,url.trim(),key.trim(),fingerprint.trim()) { profile()==id } }
+        BranchSignedReview(review.token,review.details)
+    }
+    suspend fun approveSigned(token: String): AddAddonResult = installMutex.withLock {
+        val engine = host ?: return@withLock AddAddonResult.Error("Branch Giant Engine not ready")
+        val id = profile() ?: return@withLock AddAddonResult.Error("Profile changed")
+        var registration: AddAddonResult? = null
+        try {
+            val success = withContext(Dispatchers.IO) { engine.approveSigned(id,token,{ profile()==id }) { base ->
+                pending[base]=id
+                try {
+                    val existing=AddonRepository.uiState.value.addons.firstOrNull { it.manifestUrl.trimEnd('/') == "$base/manifest.json" }
+                    if (existing != null) {
+                        AddonRepository.setAddonEnabled(existing.manifestUrl,true)
+                        AddonRepository.refreshAddon(existing.manifestUrl,true)
+                        existing.manifest?.let { registration=AddAddonResult.Success(it) }
+                        profile()==id
+                    } else {
+                        registration = AddonRepository.addAddon("$base/manifest.json")
+                        registration is AddAddonResult.Success
+                    }
+                } finally { pending.remove(base,id) }
+            } }
+            if (success) registration ?: AddAddonResult.Error("Plugin stored and catalog refresh requested")
+            else AddAddonResult.Error("Plugin not registered; verify the reviewed package")
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { AddAddonResult.Error("Signed plugin installation failed") }
+    }
+    fun cancelSigned() { host?.clearReview() }
+    fun remove(manifestUrl: String) {''')
+    screen=common/'features/addons/AddonsScreen.kt'
+    change(screen,'    var branchFormat by rememberSaveable { mutableStateOf("") }','''    var branchFormat by rememberSaveable { mutableStateOf("") }
+    var signerKey by remember { mutableStateOf("") }
+    var signerFingerprint by remember { mutableStateOf("") }
+    var signedReview by remember { mutableStateOf<BranchSignedReview?>(null) }''')
+    change(screen,'            onBranchFormatChange = { branchFormat = it },','''            onBranchFormatChange = { branchFormat = it; cancelBranchSigned(); signedReview = null },
+            signerKey = signerKey,
+            onSignerKeyChange = { signerKey = it },
+            signerFingerprint = signerFingerprint,
+            onSignerFingerprintChange = { signerFingerprint = it },''')
+    change(screen,'                    val result = if (branchFormat.isEmpty()) AddonRepository.addAddon(requestedUrl)','''                    if (branchFormat == "branch-signed") {
+                        try {
+                            signedReview = previewBranchSigned(requestedUrl,signerKey,signerFingerprint)
+                            installModalState = null
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { installModalState = AddonInstallModalState.Error("Signature, package or independent signer verification failed") }
+                        return@launch
+                    }
+                    val result = if (branchFormat.isEmpty()) AddonRepository.addAddon(requestedUrl)''')
+    change(screen,'    val trackingConsentManifest = pendingTrackingConsent','''    signedReview?.let { review ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { signedReview = null; cancelBranchSigned() },
+            title = { Text("Review signed Branch plugin") },
+            text = { Text(review.details) },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                signedReview = null; installModalState = AddonInstallModalState.Checking
+                coroutineScope.launch {
+                    installModalState = when (val result = approveBranchSigned(review.token)) {
+                        is AddAddonResult.Success -> { addonUrl = ""; signerKey = ""; signerFingerprint = ""; AddonInstallModalState.Success(result.manifest.name) }
+                        is AddAddonResult.Error -> AddonInstallModalState.Error(result.message)
+                        else -> AddonInstallModalState.Error("Plugin registration requires further approval")
+                    }
+                }
+            }) { Text("Approve and install") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { signedReview = null; cancelBranchSigned() }) { Text("Cancel") } },
+        )
+    }
+    val trackingConsentManifest = pendingTrackingConsent''')
+    change(screen,'    onBranchFormatChange: (String) -> Unit,','''    onBranchFormatChange: (String) -> Unit,
+    signerKey: String,
+    onSignerKeyChange: (String) -> Unit,
+    signerFingerprint: String,
+    onSignerFingerprintChange: (String) -> Unit,''')
+    change(screen,'        Spacer(modifier = Modifier.height(18.dp))\n        NuvioPrimaryButton(','''        if (branchFormat == "branch-signed") {
+            NuvioInputField(value = signerKey, onValueChange = onSignerKeyChange, placeholder = "Independent signer public key (PEM/base64)")
+            NuvioInputField(value = signerFingerprint, onValueChange = onSignerFingerprintChange, placeholder = "Expected SHA-256 fingerprint (64 hex characters)")
+        }
+        Spacer(modifier = Modifier.height(18.dp))
+        NuvioPrimaryButton(''')
+    # Keep upstream attribution pages, show Branch owner/engine in the original mobile About page.
+    settings=common/'features/settings/SettingsScreen.kt'
+    change(settings,'SettingsPage.About -> aboutSettingsContent(\n                    isTablet = false,','''SettingsPage.About -> {
+                    item { Text("Branch Mobile • Made by Dhananjay • Branch Giant Engine") }
+                    aboutSettingsContent(
+                    isTablet = false,''')
+    change(settings,'                    showSupportersContributorsPage = AppFeaturePolicy.supportersContributorsPageEnabled,\n                )\n                SettingsPage.Advanced','''                    showSupportersContributorsPage = AppFeaturePolicy.supportersContributorsPageEnabled,
+                )
+                }
+                SettingsPage.Advanced''')
+
+
+def integrate_signed_file(m):
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'; android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'; ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+    host=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal/BranchMobileHost.kt'
+    change(host,'    fun install(profile: Int, format: BranchNativeFormat, input: String) = engine.install(profile, format, input)','''    fun install(profile: Int, format: BranchNativeFormat, input: String): String {
+        require(format.importFormat?.let { engine.nativeFormat(it,input) } == format) { "Invalid Branch source type" }
+        return engine.install(profile, format, input)
+    }''')
+    change(host,'@Synchronized fun prepareSigned(profile: Int, url: String, key: String, fingerprint: String, active: () -> Boolean): SignedPreview {','''@Synchronized fun prepareSigned(profile: Int, url: String, bytes: ByteArray?, key: String, fingerprint: String, active: () -> Boolean): SignedPreview {''')
+    change(host,'val review = engine.prepareSignedPackage(profile,engine.downloadSignedPackage(url),key,fingerprint,url,active)','val review = engine.prepareSignedPackage(profile,bytes ?: engine.downloadSignedPackage(url),key,fingerprint,url.takeIf { bytes == null },active)')
+    for root in (common,android,ios):
+        p=root/'features/addons/BranchSourceBridge.kt'; s=p.read_text(); s=s.replace('previewBranchSigned(url: String, key: String, fingerprint: String)','previewBranchSigned(url: String, bytes: ByteArray?, key: String, fingerprint: String)').replace('BranchMobileRuntime.previewSigned(url,key,fingerprint)','BranchMobileRuntime.previewSigned(url,bytes,key,fingerprint)');p.write_text(s)
+    p=common/'features/addons/BranchSourceBridge.kt';p.write_text(p.read_text()+'''\n@androidx.compose.runtime.Composable
+internal expect fun rememberBranchPackagePicker(onResult: (ByteArray?) -> Unit): () -> Unit
+''')
+    p=android/'features/addons/BranchSourceBridge.kt';p.write_text(p.read_text()+'''
+@androidx.compose.runtime.Composable
+internal actual fun rememberBranchPackagePicker(onResult: (ByteArray?) -> Unit): () -> Unit {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val callback = androidx.compose.runtime.rememberUpdatedState(onResult)
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(8192)
+                        while (true) { val size = input.read(buffer); if (size < 0) break; require(size > 0 && out.size()+size <= 768*1024+70000+1024); out.write(buffer,0,size) }
+                        out.toByteArray().takeIf { it.isNotEmpty() }
+                    }
+                }.getOrNull()
+            }
+            callback.value(bytes)
+        }
+    }
+    return { launcher.launch(arrayOf("application/octet-stream","application/zip","*/*")) }
+}
+''');s=p.read_text().replace('import com.nuvio.app.core.network.BranchMobileRuntime','import com.nuvio.app.core.network.BranchMobileRuntime\nimport kotlinx.coroutines.launch');p.write_text(s)
+    p=ios/'features/addons/BranchSourceBridge.kt';p.write_text(p.read_text()+'''\n@androidx.compose.runtime.Composable
+internal actual fun rememberBranchPackagePicker(onResult: (ByteArray?) -> Unit): () -> Unit = { onResult(null) }
+''')
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(runtime,'suspend fun previewSigned(url: String, key: String, fingerprint: String)','suspend fun previewSigned(url: String, bytes: ByteArray?, key: String, fingerprint: String)')
+    change(runtime,'engine.prepareSigned(id,url.trim(),key.trim(),fingerprint.trim())','engine.prepareSigned(id,url.trim(),bytes,key.trim(),fingerprint.trim())')
+    screen=common/'features/addons/AddonsScreen.kt'
+    change(screen,'    var signedReview by remember { mutableStateOf<BranchSignedReview?>(null) }','''    var signedReview by remember { mutableStateOf<BranchSignedReview?>(null) }
+    var signedBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val pickBranchPackage = rememberBranchPackagePicker { bytes -> signedBytes = bytes }''')
+    change(screen,'onBranchFormatChange = { branchFormat = it; cancelBranchSigned(); signedReview = null },','onBranchFormatChange = { branchFormat = it; cancelBranchSigned(); signedReview = null; signedBytes = null },\n            signedFileSelected = signedBytes != null,\n            onPickSignedFile = pickBranchPackage,')
+    change(screen,'if (requestedUrl.isBlank()) {','if (requestedUrl.isBlank() && !(branchFormat == "branch-signed" && signedBytes != null)) {')
+    change(screen,'signedReview = previewBranchSigned(requestedUrl,signerKey,signerFingerprint)','signedReview = previewBranchSigned(requestedUrl,signedBytes,signerKey,signerFingerprint)')
+    change(screen,'addonUrl = ""; signerKey = ""; signerFingerprint = ""; AddonInstallModalState.Success','addonUrl = ""; signerKey = ""; signerFingerprint = ""; signedBytes = null; AddonInstallModalState.Success')
+    change(screen,'    signerKey: String,\n    onSignerKeyChange: (String) -> Unit,','    signedFileSelected: Boolean,\n    onPickSignedFile: () -> Unit,\n    signerKey: String,\n    onSignerKeyChange: (String) -> Unit,')
+    change(screen,'        if (branchFormat == "branch-signed") {\n            NuvioInputField','''        if (branchFormat == "branch-signed") {
+            androidx.compose.material3.TextButton(onClick = onPickSignedFile) { Text(if (signedFileSelected) "Branch package selected" else "Choose .branchpkg file") }
+            NuvioInputField''')
+    change(screen,'            enabled = addonUrl.isNotBlank(),','            enabled = addonUrl.isNotBlank() || (branchFormat == "branch-signed" && signedFileSelected),')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -126,30 +530,6 @@ class BranchMobileHost(context: Context) {
     android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
     network=android/'core/network/SharedOkHttpClient.kt'
     change(network,'OkHttpClient.Builder().dns(NuvioDns).build()','OkHttpClient.Builder().dns(NuvioDns).addInterceptor(BranchMobileRuntime.interceptor).build()')
-    (network.parent/'BranchMobileRuntime.kt').write_text('''package com.nuvio.app.core.network
-import android.content.Context
-import com.nuvio.tv.core.universal.BranchMobileHost
-import com.nuvio.app.features.profiles.ProfileRepository
-import com.nuvio.app.features.addons.AddonRepository
-import okhttp3.Interceptor
-import okhttp3.Response
-import okhttp3.Protocol
-import okhttp3.ResponseBody.Companion.toResponseBody
-
-internal object BranchMobileRuntime {
-    @Volatile private var host: BranchMobileHost? = null
-    fun initialize(context: Context) { synchronized(this) { if (host == null) host = BranchMobileHost(context) } }
-    private fun profile(): Int? = ProfileRepository.state.value.activeProfile?.let { if (it.usesPrimaryAddons) 1 else it.profileIndex }
-    private fun allowed(profileId: Int, base: String): Boolean = profile() == profileId && AddonRepository.uiState.value.addons.any { it.enabled && it.manifestUrl.trimEnd('/') == "$base/manifest.json" }
-    val interceptor = Interceptor { chain ->
-        if (chain.request().url.host != "branch-local.invalid") chain.proceed(chain.request()) else {
-            val engine = host
-            if (engine == null) Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503).message("Branch engine not ready").body("{}".toResponseBody()).build()
-            else engine.interceptor(::profile,::allowed).intercept(chain)
-        }
-    }
-}
-''')
     app=android/'NuvioApplication.kt'
     change(app,'        DnsPlatform.initialize(this)','''        val process = if (android.os.Build.VERSION.SDK_INT >= 28) Application.getProcessName() else runCatching { java.io.File("/proc/self/cmdline").readText().substringBefore('\\u0000') }.getOrDefault("")
         if (process == packageName) {
@@ -174,7 +554,10 @@ internal object BranchMobileRuntime {
     copy(a.badges_license,assets/'FR-Badges-LICENSE.txt')
     copy(m/'LICENSE',assets/'NuvioMobile-Enhanced-GPL-3.0.txt')
     (assets/'credits.txt').write_text('Branch Mobile\nMade by Dhananjay\nBranch Giant Engine\nMobile base: NuvioMobile-Enhanced, GPL-3.0, '+REF+'\n')
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'ENGINE SOURCE STAGED; installer, FR-Badges binding, lifecycle and compiled/device verification pending'},indent=2))
-    print('Native mobile base staged; copied',len(inventory),'verified source/assets. Not a release.')
+    integrate_remaining(m)
+    integrate_signed(m)
+    integrate_signed_file(m)
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: engine, legacy and signed HTTPS/file source installer, FR-Badges, profile cleanup, Branch About; APK compilation/device verification and signing continuity pending'},indent=2))
+    print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
