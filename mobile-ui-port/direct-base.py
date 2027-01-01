@@ -416,6 +416,46 @@ internal actual fun rememberBranchPackagePicker(onResult: (ByteArray?) -> Unit):
     change(screen,'            enabled = addonUrl.isNotBlank(),','            enabled = addonUrl.isNotBlank() || (branchFormat == "branch-signed" && signedFileSelected),')
 
 
+def integrate_branding(m,b):
+    root=m/'composeApp/src/commonMain'; resources=root/'composeResources'
+    drawable=resources/'drawable'; drawable.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(b/'app/src/main/res/mipmap-xxxhdpi/ic_launcher_cinema.png',drawable/'branch_mobile_symbol.png')
+    changed=0
+    for f in resources.glob('values*/strings.xml'):
+        s=f.read_text(encoding='utf-8')
+        import re
+        s,n=re.subn(r'(<string name="app_brand_name">)[^<]*(</string>)',r'\g<1>Branch Mobile\g<2>',s)
+        if n: f.write_text(s,encoding='utf-8'); changed+=n
+    assert changed>0,'Missing original branding resource'
+    brand=root/'kotlin/com/nuvio/app/features/settings/AppBrandWordmark.kt'
+    change(brand,'import androidx.compose.foundation.Image','''import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.branch_mobile_symbol''')
+    change(brand,'''        Image(
+            painter = painter,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Fit,
+        )''','''        Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(
+                painter = painter,
+                modifier = Modifier.fillMaxHeight().aspectRatio(1f),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Branch", style = MaterialTheme.typography.headlineSmall, maxLines = 1)
+        }''')
+    change(brand,'return icon?.wordmarkResource ?: MaterialTheme.appTheme.wordmarkResource(state.selected)','return Res.drawable.branch_mobile_symbol')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -557,6 +597,7 @@ class BranchMobileHost(context: Context) {
     integrate_remaining(m)
     integrate_signed(m)
     integrate_signed_file(m)
+    integrate_branding(m,b)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: engine, legacy and signed HTTPS/file source installer, FR-Badges, profile cleanup, Branch About; APK compilation/device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
