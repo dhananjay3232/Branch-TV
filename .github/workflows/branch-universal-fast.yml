@@ -1,4 +1,4 @@
-name: Branch Mobile APK (Update-safe)
+name: Branch Mobile Release
 on:
   push:
     branches: [main]
