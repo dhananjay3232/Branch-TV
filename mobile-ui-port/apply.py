@@ -393,6 +393,335 @@ private fun LegacySidebarScaffold(''')
     main.write_text(s, encoding="utf-8")
 
 
+
+def restore_mobile_touch(branch: Path):
+    # Preserve previously developed mobile touch repairs.
+    root = branch
+    src = root / "app/src/main/java/com/nuvio/tv"
+    helper = src / "ui/components/BranchMobileTap.kt"
+    helper.write_text('''package com.nuvio.tv.ui.components
+
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.input.pointer.pointerInput
+import com.nuvio.tv.BuildConfig
+
+/**
+ * Touch fallback for TV-oriented controls on the dedicated phone build.
+ * Consumed gestures (including native clicks and scroll gestures) are not
+ * handled again. Key handling and existing appearance remain unchanged.
+ */
+internal fun Modifier.branchMobileTap(
+    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit
+): Modifier {
+    if (BuildConfig.BRANCH_TARGET != "mobile" || !enabled) return this
+    return composed {
+        val click = rememberUpdatedState(onClick)
+        val longClick = rememberUpdatedState(onLongClick)
+        Modifier.pointerInput(onLongClick != null) {
+            detectTapGestures(
+                onLongPress = if (onLongClick != null) { { longClick.value?.invoke(); Unit } } else null,
+                onTap = { click.value.invoke() }
+            )
+        }
+    }
+}
+''', encoding="utf-8")
+
+    def patch(file, changes):
+        p = src / file
+        s = p.read_text(encoding="utf-8")
+        assert "import com.nuvio.tv.ui.components.branchMobileTap" not in s, file
+        first_import = s.index("\nimport ")
+        s = s[:first_import] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[first_import:]
+        for old, new, count in changes:
+            actual = s.count(old)
+            if actual != count:
+                raise RuntimeError(f"{file}: expected {count}, found {actual}: {old[:100]!r}")
+            s = s.replace(old, new)
+        p.write_text(s, encoding="utf-8")
+        print(f"Touch fallback applied: {file}")
+
+    patch("ui/screens/account/AuthQrSignInScreen.kt", [
+        ("modifier = if (focusMainAction) Modifier.focusRequester(initialFocusRequester) else Modifier,", 
+         "modifier = (if (focusMainAction) Modifier.focusRequester(initialFocusRequester) else Modifier).branchMobileTap(enabled = !uiState.isLoading, onClick = onRefreshOrSignOut),", 1),
+        ("""modifier = if (!focusEmail && !focusMainAction) {
+                    Modifier.focusRequester(initialFocusRequester)
+                } else {
+                    Modifier
+                },""",
+         """modifier = (if (!focusEmail && !focusMainAction) {
+                    Modifier.focusRequester(initialFocusRequester)
+                } else {
+                    Modifier
+                }).branchMobileTap(onClick = onBackOrContinue),""", 1),
+        ("""onClick = submit,
+            enabled = canSignIn,
+            modifier = Modifier.fillMaxWidth(),""",
+         """onClick = submit,
+            enabled = canSignIn,
+            modifier = Modifier.fillMaxWidth().branchMobileTap(enabled = canSignIn, onClick = submit),""", 1),
+        ("""    Button(
+        onClick = {
+            val target = url ?: return@Button
+            openError = runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+            }.isFailure
+        },
+        enabled = url != null && !uiState.isLoading,
+        modifier = Modifier.fillMaxWidth()
+    )""",
+         """    // This screen is only reached in the dedicated mobile APK. Use a
+    // standard phone button so browser authorization is not key-dependent.
+    androidx.compose.material3.Button(
+        onClick = {
+            val target = url
+            if (target != null) {
+                openError = runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                }.isFailure
+            }
+        },
+        enabled = url != null && !uiState.isLoading,
+        modifier = Modifier.fillMaxWidth(),
+        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+            containerColor = AuthSecondaryButtonBackground,
+            contentColor = AuthTextPrimary,
+            disabledContainerColor = AuthSecondaryButtonBackground.copy(alpha = 0.45f),
+            disabledContentColor = AuthTextSecondary
+        )
+    )""", 1),
+    ])
+    patch("ui/screens/settings/CinemaSettingsShell.kt", [
+        ("Card(onClick = onClick, modifier = modifier, colors = colors", "Card(onClick = onClick, modifier = modifier.branchMobileTap(onClick = onClick), colors = colors", 1),
+        ("onClick = onClick,\n        modifier = modifier,\n        colors = CardDefaults.colors(", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick),\n        colors = CardDefaults.colors(", 1),
+    ])
+    patch("ui/screens/settings/SettingsDesignSystem.kt", [
+        ("onClick = onClick,\n        modifier = appliedModifier\n", "onClick = onClick,\n        modifier = appliedModifier.branchMobileTap(onClick = onClick)\n", 2),
+        ("onClick = onClick,\n        enabled = enabled,\n        modifier = modifier,\n", "onClick = onClick,\n        enabled = enabled,\n        modifier = modifier.branchMobileTap(enabled = enabled, onClick = onClick),\n", 1),
+        ("onClick = onClick,\n        modifier = modifier.onFocusChanged", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick).onFocusChanged", 1),
+    ])
+    patch("MainActivity.kt", [
+        ("onClick = onClick,\n        modifier = modifier\n            .height(NuvioComponents.tokens.sidebar.itemHeight)", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick)\n            .height(NuvioComponents.tokens.sidebar.itemHeight)", 1),
+    ])
+    patch("ui/screens/detail/HeroSection.kt", [
+        ("modifier = modifier\n            .then(if (cinema) Modifier.height(33.dp).buttonBlur", "modifier = modifier.branchMobileTap(enabled = enabled, onLongClick = onLongPress, onClick = onClick)\n            .then(if (cinema) Modifier.height(33.dp).buttonBlur", 1),
+        ("modifier = Modifier\n            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)\n            .size(if (cinema) 33.dp else NuvioTheme.spacing.xxxl)", "modifier = Modifier.branchMobileTap(enabled = enabled, onLongClick = onLongPress, onClick = onClick)\n            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)\n            .size(if (cinema) 33.dp else NuvioTheme.spacing.xxxl)", 1),
+    ])
+    patch("ui/screens/player/CinemaPlayerControls.kt", [
+        ("interactionSource = interactions,\n        modifier = modifier\n            .height(33.dp).widthIn", "interactionSource = interactions,\n        modifier = modifier.branchMobileTap(onLongClick = onLongClick, onClick = onClick)\n            .height(33.dp).widthIn", 1),
+    ])
+    print("Existing mobile UI touch repair complete; TV modifier is a no-op.")
+
+    src = root / "app/src/main/java/com/nuvio/tv"
+    res = root / "app/src/main/res"
+
+    def change(p, old, new):
+        s = p.read_text(encoding="utf-8")
+        assert s.count(old) == 1, (str(p), old[:100], s.count(old))
+        p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+    def add_touch_import(p):
+        s = p.read_text(encoding="utf-8")
+        if "import com.nuvio.tv.ui.components.branchMobileTap\n" not in s:
+            i = s.index("\nimport ")
+            p.write_text(s[:i] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[i:], encoding="utf-8")
+
+    p = src / "ui/screens/stream/StreamScreen.kt"
+    add_touch_import(p)
+    change(p, "streams = uiState.filteredStreams,\n                    availableAddons", "streams = uiState.filteredStreams,\n                    allStreams = uiState.allStreams,\n                    availableAddons")
+    change(p, "streams: List<Stream>,\n    availableAddons: List<String>,", "streams: List<Stream>,\n    allStreams: List<Stream>,\n    availableAddons: List<String>,")
+    change(p, "    var enter by remember { mutableStateOf(false) }\n    var firstStreamFocusRequestId", '''    val isMobile = com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile"
+    var streamQuery by rememberSaveable { mutableStateOf("") }
+    val searching = isMobile && streamQuery.isNotBlank()
+    val displayedStreams = remember(streams, allStreams, selectedAddonFilter, streamQuery, isMobile) {
+        if (!isMobile || streamQuery.isBlank()) streams
+        else {
+            val terms = streamQuery.trim().split(Regex("\\\\s+"))
+            allStreams.filter { stream ->
+                val searchable = listOfNotNull(
+                    stream.name, stream.title, stream.description, stream.addonName,
+                    stream.pluginSourceName, stream.quality, stream.badges.joinToString(" ") { it.name }
+                ).joinToString(" ")
+                (selectedAddonFilter == null || stream.addonGroupName == selectedAddonFilter) &&
+                    terms.all { searchable.contains(it, ignoreCase = true) }
+            }
+        }
+    }
+    var enter by remember { mutableStateOf(false) }
+    var firstStreamFocusRequestId''')
+    change(p, "val firstStreamKey = streams.firstOrNull()?.stableKey(0)", "val firstStreamKey = if (isMobile) null else streams.firstOrNull()?.stableKey(0)")
+    change(p, "    LaunchedEffect(shouldRestoreFocusedStream) {\n        if (shouldRestoreFocusedStream) {\n            userMovedFromFirstResult = true", """    LaunchedEffect(shouldRestoreFocusedStream) {
+        if (shouldRestoreFocusedStream && isMobile) onRestoreFocusedStreamHandled()
+        if (shouldRestoreFocusedStream) {
+            userMovedFromFirstResult = true""")
+    change(p, "                // Addon filter chips\n", '''                if (isMobile) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = streamQuery,
+                        onValueChange = { streamQuery = it },
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        singleLine = true,
+                        label = { androidx.compose.material3.Text(stringResource(R.string.branch_stream_search)) },
+                        trailingIcon = {
+                            if (streamQuery.isNotEmpty()) {
+                                androidx.compose.material3.TextButton(onClick = { streamQuery = "" }) {
+                                    androidx.compose.material3.Text(stringResource(R.string.branch_stream_search_clear))
+                                }
+                            }
+                        },
+                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = NuvioTheme.colors.TextPrimary,
+                            unfocusedTextColor = NuvioTheme.colors.TextPrimary,
+                            focusedBorderColor = Color(0xFF68E6B5),
+                            unfocusedBorderColor = NuvioTheme.colors.Border,
+                            focusedLabelColor = Color(0xFF68E6B5),
+                            unfocusedLabelColor = NuvioTheme.colors.TextPrimary,
+                            cursorColor = Color(0xFF68E6B5)
+                        )
+                    )
+                }
+
+                // Addon filter chips
+''')
+    change(p, """                        sharedStream == null && streams.isEmpty() -> {
+                            EmptyState()
+                        }""", """                        sharedStream == null && displayedStreams.isEmpty() -> {
+                            if (searching && allStreams.isNotEmpty()) {
+                                Text(stringResource(R.string.branch_stream_search_empty), color = NuvioTheme.colors.TextPrimary)
+                            } else EmptyState()
+                        }""")
+    change(p, "                            StreamsList(\n                                streams = streams,", "                            StreamsList(\n                                streams = displayedStreams,")
+    change(p, "shouldRestoreFocusedStream = shouldRestoreFocusedStream,\n                                onRestoreFocusedStreamHandled", "shouldRestoreFocusedStream = shouldRestoreFocusedStream && !isMobile,\n                                onRestoreFocusedStreamHandled")
+    change(p, "                                onExpandStreams = onExpandStreams\n", "                                onExpandStreams = { if (!searching) onExpandStreams() }\n")
+    change(p, "        onClick = onClick,\n        modifier = Modifier\n            .fillMaxWidth()\n            .then(if (focusRequester", "        onClick = onClick,\n        modifier = Modifier\n            .fillMaxWidth()\n            .branchMobileTap(onClick = onClick)\n            .then(if (focusRequester")
+    p = src / "ui/screens/player/PlayerScreen.kt"
+    add_touch_import(p)
+    change(p, "        onLongClick = onLongClick,\n        enabled = enabled,\n        modifier = Modifier\n            .size(NuvioTheme.spacing.xxxl)", """        onLongClick = onLongClick,
+        enabled = enabled,
+        modifier = Modifier
+            .size(if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") 48.dp else NuvioTheme.spacing.xxxl)
+            .branchMobileTap(enabled = enabled, onLongClick = onLongClick, onClick = onClick)""")
+    for folder, strings in {
+        "values": ("Search streams", "Clear", "No matching streams"),
+        "values-hi": ("स्ट्रीम खोजें", "हटाएँ", "कोई मिलती-जुलती स्ट्रीम नहीं मिली"),
+        "values-mr": ("स्ट्रीम शोधा", "काढा", "जुळणारी स्ट्रीम सापडली नाही"),
+    }.items():
+        d = res / folder
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "branch_stream_search.xml"
+        assert not f.exists(), str(f)
+        keys = ["branch_stream_search", "branch_stream_search_clear", "branch_stream_search_empty"]
+        f.write_text('<resources>\n' + ''.join(f'    <string name="{key}">{value}</string>\n' for key, value in zip(keys, strings)) + '</resources>\n', encoding="utf-8")
+    print("Mobile stream search and player touch patch applied.")
+
+    src = root / "app/src/main/java/com/nuvio/tv"
+    res = root / "app/src/main/res"
+
+    def change(p, old, new):
+        s = p.read_text(encoding="utf-8")
+        assert s.count(old) == 1, (str(p), old[:100], s.count(old))
+        p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+    def add_touch_import(p):
+        s = p.read_text(encoding="utf-8")
+        if "import com.nuvio.tv.ui.components.branchMobileTap\n" not in s:
+            i = s.index("\nimport ")
+            p.write_text(s[:i] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[i:], encoding="utf-8")
+
+    # Use native touch and IME semantics in the existing account form on phones.
+    p = src / "ui/screens/account/InputField.kt"
+    change(p, "    val textFieldFocusRequester = remember { FocusRequester() }", '''    if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") {
+        val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        androidx.compose.material3.OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { androidx.compose.material3.Text(placeholder) },
+            shape = RoundedCornerShape(NuvioTheme.radii.md),
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
+            keyboardActions = KeyboardActions(
+                onDone = { onImeAction(); keyboard?.hide() },
+                onNext = { onImeAction(); focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Next) }
+            ),
+            visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+            colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                focusedTextColor = NuvioTheme.colors.TextPrimary,
+                unfocusedTextColor = NuvioTheme.colors.TextPrimary,
+                focusedBorderColor = Color(0xFF68E6B5),
+                unfocusedBorderColor = NuvioTheme.colors.Border,
+                focusedLabelColor = Color(0xFF68E6B5),
+                unfocusedLabelColor = NuvioTheme.colors.TextSecondary,
+                cursorColor = Color(0xFF68E6B5)
+            )
+        )
+        return
+    }
+    val textFieldFocusRequester = remember { FocusRequester() }''')
+    p = src / "ui/screens/account/AuthQrSignInScreen.kt"
+    change(p, 'var password by rememberSaveable { mutableStateOf("") }', 'var password by remember { mutableStateOf("") }')
+    p = src / "ui/screens/account/AccountSettingsContent.kt"
+    for part in ("title", "subtitle"):
+        change(p, f"if (viewModel.usesEmailPasswordLogin) R.string.account_signin_email_{part} else R.string.account_signin_qr_{part}",
+            f'''when {{
+                                    viewModel.usesEmailPasswordLogin -> R.string.account_signin_email_{part}
+                                    com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile" -> R.string.branch_mobile_signin_{part}
+                                    else -> R.string.account_signin_qr_{part}
+                                }}''')
+    # Preserve the existing format-specific installers and validation. Make their controls tappable.
+    p = src / "ui/screens/addon/AddonManagerScreen.kt"
+    add_touch_import(p)
+    change(p, '''onClick = { isEditing = true },
+                                    modifier = Modifier
+                                        .weight(1f)''', '''onClick = { isEditing = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .branchMobileTap(onClick = { isEditing = true })''')
+    change(p, '''enabled = !uiState.isInstalling,
+                                    modifier = Modifier
+                                        .focusRequester(installButtonFocusRequester)''', '''enabled = !uiState.isInstalling,
+                                    modifier = Modifier
+                                        .branchMobileTap(enabled = !uiState.isInstalling, onClick = {
+                                            viewModel.installAddon()
+                                            isEditing = false
+                                            keyboardController?.hide()
+                                            runCatching { installButtonFocusRequester.requestFocus() }
+                                        })
+                                        .focusRequester(installButtonFocusRequester)''')
+    p = src / "ui/screens/plugin/PluginScreen.kt"
+    add_touch_import(p)
+    change(p, '''onClick = { isEditing = true },
+                    modifier = Modifier.weight(1f),''', '''onClick = { isEditing = true },
+                    modifier = Modifier.weight(1f).branchMobileTap(onClick = { isEditing = true }),''')
+    change(p, '''enabled = !isLoading && url.isNotBlank(),
+                    modifier = Modifier
+                        .focusRequester(submitFocusRequester)''', '''enabled = !isLoading && url.isNotBlank(),
+                    modifier = Modifier
+                        .branchMobileTap(enabled = !isLoading && url.isNotBlank(), onClick = {
+                            onConfirm()
+                            isEditing = false
+                            keyboardController?.hide()
+                            runCatching { submitFocusRequester.requestFocus() }
+                        })
+                        .focusRequester(submitFocusRequester)''')
+    for folder, strings in {
+        "values": ("Sign in", "Sign in securely on this phone"),
+        "values-hi": ("लॉगिन करें", "इसी मोबाइल में सुरक्षित लॉगिन करें"),
+        "values-mr": ("लॉगिन करा", "याच मोबाइलवर सुरक्षित लॉगिन करा"),
+    }.items():
+        d = res / folder
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "branch_mobile_signin.xml"
+        assert not f.exists()
+        f.write_text(f'<resources>\n    <string name="branch_mobile_signin_title">{strings[0]}</string>\n    <string name="branch_mobile_signin_subtitle">{strings[1]}</string>\n</resources>\n', encoding="utf-8")
+    print("Native mobile account inputs, account labels and source installer touch controls prepared.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--branch-source", type=Path, required=True)
@@ -401,6 +730,7 @@ def main():
     apply_foundation(args.branch_source, args.reference)
     port_search_input(args.branch_source / "app/src/main/java/com/nuvio/tv/ui/screens/search/SearchScreen.kt")
     port_navigation(args.branch_source, args.reference)
+    restore_mobile_touch(args.branch_source)
     print("Original visual foundation, search input and upstream floating navigation applied. Other screens remain; not final.")
 
 if __name__ == "__main__":
