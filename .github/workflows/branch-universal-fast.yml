@@ -785,6 +785,117 @@ jobs:
           assert len(filters) == 260 and sum(x.get("isEnabled", True) for x in filters) == 220
           print("Giant Engine unchanged; FR-Badges preset intact.")
           PY
+      - name: Improve mobile stream search and player touch controls
+        if: matrix.target == 'mobile'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          src = root / "app/src/main/java/com/nuvio/tv"
+          res = root / "app/src/main/res"
+          
+          def change(p, old, new):
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, (str(p), old[:100], s.count(old))
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          
+          def add_touch_import(p):
+              s = p.read_text(encoding="utf-8")
+              if "import com.nuvio.tv.ui.components.branchMobileTap\n" not in s:
+                  i = s.index("\nimport ")
+                  p.write_text(s[:i] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[i:], encoding="utf-8")
+          
+          p = src / "ui/screens/stream/StreamScreen.kt"
+          add_touch_import(p)
+          change(p, "streams = uiState.filteredStreams,\n                    availableAddons", "streams = uiState.filteredStreams,\n                    allStreams = uiState.allStreams,\n                    availableAddons")
+          change(p, "streams: List<Stream>,\n    availableAddons: List<String>,", "streams: List<Stream>,\n    allStreams: List<Stream>,\n    availableAddons: List<String>,")
+          change(p, "    var enter by remember { mutableStateOf(false) }\n    var firstStreamFocusRequestId", '''    val isMobile = com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile"
+              var streamQuery by rememberSaveable { mutableStateOf("") }
+              val searching = isMobile && streamQuery.isNotBlank()
+              val displayedStreams = remember(streams, allStreams, selectedAddonFilter, streamQuery, isMobile) {
+                  if (!isMobile || streamQuery.isBlank()) streams
+                  else {
+                      val terms = streamQuery.trim().split(Regex("\\\\s+"))
+                      allStreams.filter { stream ->
+                          val searchable = listOfNotNull(
+                              stream.name, stream.title, stream.description, stream.addonName,
+                              stream.pluginSourceName, stream.quality, stream.badges.joinToString(" ") { it.name }
+                          ).joinToString(" ")
+                          (selectedAddonFilter == null || stream.addonGroupName == selectedAddonFilter) &&
+                              terms.all { searchable.contains(it, ignoreCase = true) }
+                      }
+                  }
+              }
+              var enter by remember { mutableStateOf(false) }
+              var firstStreamFocusRequestId''')
+          change(p, "val firstStreamKey = streams.firstOrNull()?.stableKey(0)", "val firstStreamKey = if (isMobile) null else streams.firstOrNull()?.stableKey(0)")
+          change(p, "    LaunchedEffect(shouldRestoreFocusedStream) {\n        if (shouldRestoreFocusedStream) {\n            userMovedFromFirstResult = true", """    LaunchedEffect(shouldRestoreFocusedStream) {
+                  if (shouldRestoreFocusedStream && isMobile) onRestoreFocusedStreamHandled()
+                  if (shouldRestoreFocusedStream) {
+                      userMovedFromFirstResult = true""")
+          change(p, "                // Addon filter chips\n", '''                if (isMobile) {
+                              androidx.compose.material3.OutlinedTextField(
+                                  value = streamQuery,
+                                  onValueChange = { streamQuery = it },
+                                  modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                  singleLine = true,
+                                  label = { androidx.compose.material3.Text(stringResource(R.string.branch_stream_search)) },
+                                  trailingIcon = {
+                                      if (streamQuery.isNotEmpty()) {
+                                          androidx.compose.material3.TextButton(onClick = { streamQuery = "" }) {
+                                              androidx.compose.material3.Text(stringResource(R.string.branch_stream_search_clear))
+                                          }
+                                      }
+                                  },
+                                  colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                                      focusedTextColor = NuvioTheme.colors.TextPrimary,
+                                      unfocusedTextColor = NuvioTheme.colors.TextPrimary,
+                                      focusedBorderColor = Color(0xFF68E6B5),
+                                      unfocusedBorderColor = NuvioTheme.colors.Border,
+                                      focusedLabelColor = Color(0xFF68E6B5),
+                                      unfocusedLabelColor = NuvioTheme.colors.TextPrimary,
+                                      cursorColor = Color(0xFF68E6B5)
+                                  )
+                              )
+                          }
+          
+                          // Addon filter chips
+          ''')
+          change(p, """                        sharedStream == null && streams.isEmpty() -> {
+                                      EmptyState()
+                                  }""", """                        sharedStream == null && displayedStreams.isEmpty() -> {
+                                      if (searching && allStreams.isNotEmpty()) {
+                                          Text(stringResource(R.string.branch_stream_search_empty), color = NuvioTheme.colors.TextPrimary)
+                                      } else EmptyState()
+                                  }""")
+          change(p, "                            StreamsList(\n                                streams = streams,", "                            StreamsList(\n                                streams = displayedStreams,")
+          change(p, "shouldRestoreFocusedStream = shouldRestoreFocusedStream,\n                                onRestoreFocusedStreamHandled", "shouldRestoreFocusedStream = shouldRestoreFocusedStream && !isMobile,\n                                onRestoreFocusedStreamHandled")
+          change(p, "                                onExpandStreams = onExpandStreams\n", "                                onExpandStreams = { if (!searching) onExpandStreams() }\n")
+          change(p, "        onClick = onClick,\n        modifier = Modifier\n            .fillMaxWidth()\n            .then(if (focusRequester", "        onClick = onClick,\n        modifier = Modifier\n            .fillMaxWidth()\n            .branchMobileTap(onClick = onClick)\n            .then(if (focusRequester")
+          p = src / "ui/screens/player/PlayerScreen.kt"
+          add_touch_import(p)
+          change(p, "        onLongClick = onLongClick,\n        enabled = enabled,\n        modifier = Modifier\n            .size(NuvioTheme.spacing.xxxl)", """        onLongClick = onLongClick,
+                  enabled = enabled,
+                  modifier = Modifier
+                      .size(if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") 48.dp else NuvioTheme.spacing.xxxl)
+                      .branchMobileTap(enabled = enabled, onLongClick = onLongClick, onClick = onClick)""")
+          for folder, strings in {
+              "values": ("Search streams", "Clear", "No matching streams"),
+              "values-hi": ("स्ट्रीम खोजें", "हटाएँ", "कोई मिलती-जुलती स्ट्रीम नहीं मिली"),
+              "values-mr": ("स्ट्रीम शोधा", "काढा", "जुळणारी स्ट्रीम सापडली नाही"),
+          }.items():
+              d = res / folder
+              d.mkdir(parents=True, exist_ok=True)
+              f = d / "branch_stream_search.xml"
+              assert not f.exists(), str(f)
+              keys = ["branch_stream_search", "branch_stream_search_clear", "branch_stream_search_empty"]
+              f.write_text('<resources>\n' + ''.join(f'    <string name="{key}">{value}</string>\n' for key, value in zip(keys, strings)) + '</resources>\n', encoding="utf-8")
+          print("Mobile stream search and player touch patch applied.")
+          PY
+          cd "$RUNNER_TEMP/branch-source"
+          sha256sum -c "$RUNNER_TEMP/branch-engine-before.sha256"
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
