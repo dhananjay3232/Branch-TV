@@ -1,5 +1,8 @@
 name: Branch Mobile APK (Update-safe)
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/branch-universal-fast.yml']
   workflow_dispatch:
     inputs:
       allow_signing_migration:
@@ -13,6 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[branch-compile]')
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -23,11 +27,12 @@ jobs:
           - label: Mobile 64-bit
             target: mobile
             abi: arm64-v8a
-            apk: Branch-Mobile-64bit-Build-${{ github.run_number }}.apk
+            apk: Branch-Mobile-64bit-Build-${{ github.run_number }}${{ github.event_name == 'push' && '-UNRELEASED' || '' }}.apk
     env:
       BRANCH_TARGET: ${{ matrix.target }}
       BRANCH_ABI: ${{ matrix.abi }}
-      BRANCH_APK: Branch-Mobile-64bit-Build-${{ github.run_number }}.apk
+      BRANCH_APK: ${{ matrix.apk }}
+      BRANCH_COMPILE_ONLY: ${{ github.event_name == 'push' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -35,6 +40,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Load permanent mobile signing key
+        if: github.event_name == 'workflow_dispatch'
         env:
           BRANCH_MOBILE_KEYSTORE_B64: ${{ secrets.BRANCH_MOBILE_KEYSTORE_B64 }}
           BRANCH_MOBILE_KEYSTORE_PASSWORD: ${{ secrets.BRANCH_MOBILE_KEYSTORE_PASSWORD }}
@@ -1059,8 +1065,9 @@ jobs:
           previous_version = int(re.search(r"versionCode='(\d+)'", meta).group(1))
           cert = subprocess.check_output([str(tools/"apksigner"), "verify", "--print-certs", str(apk)], text=True)
           previous_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
-          same = previous_cert == os.environ["BRANCH_SIGNER_SHA256"]
-          if not same:
+          compile_only = os.environ["BRANCH_COMPILE_ONLY"].lower() == "true"
+          same = previous_cert == os.environ.get("BRANCH_SIGNER_SHA256")
+          if not compile_only and not same:
               # Once the permanent key is published, do not permit another
               # rotation simply via a workflow button.
               assert not os.environ["BRANCH_PREVIOUS_TAG"].startswith("branch-mobile-"), "Permanent mobile signing key changed; restore the original key."
@@ -1111,6 +1118,15 @@ jobs:
           assert f"package: name='{package}'" in badging
           assert f"versionCode='{os.environ['BRANCH_VERSION_CODE']}'" in badging
           dest = out / name
+          if os.environ["BRANCH_COMPILE_ONLY"].lower() == "true":
+              # This artifact is intentionally not signed with the permanent key.
+              # Preserve it for build diagnostics; never publish or claim update compatibility.
+              assert name.endswith("-UNRELEASED.apk")
+              shutil.copy2(apk, dest)
+              with (out / f"verification-{name}.txt").open("w", encoding="utf-8") as f:
+                  f.write(f"{name}\nPackage: {package}\nABI: {abi}\nversionCode: {os.environ['BRANCH_VERSION_CODE']}\nCompilation and ABI checks passed. NOT permanently signed. Do not install as an update.\n")
+              print("Compile-only artifact verified; permanent signing and release disabled.")
+              raise SystemExit(0)
           keystore = pathlib.Path(os.environ["RUNNER_TEMP"]) / "branch-mobile-signing.keystore"
           subprocess.run([
               os.environ["APKSIGNER"], "sign", "--ks", str(keystore),
@@ -1148,7 +1164,7 @@ jobs:
           sudo dmesg -T | tail -n 30 || true
       - uses: actions/upload-artifact@v4
         with:
-          name: Branch-APK-${{ matrix.abi }}-${{ matrix.target }}
+          name: Branch-APK-${{ matrix.abi }}-${{ matrix.target }}${{ github.event_name == 'push' && '-UNRELEASED' || '' }}
           path: |
             ${{ runner.temp }}/branch-apk/${{ matrix.apk }}
             ${{ runner.temp }}/branch-apk/${{ matrix.apk }}.sha256
@@ -1156,7 +1172,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
