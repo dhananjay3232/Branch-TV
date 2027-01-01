@@ -179,6 +179,149 @@ jobs:
           sed -i '/^org\.gradle\.jvmargs=/d; /^kotlin\.daemon\.jvmargs=/d; /^org\.gradle\.workers\.max=/d; /^org\.gradle\.daemon=/d; /^org\.gradle\.caching=/d' "$RUNNER_TEMP/branch-source/gradle.properties"
           printf '\norg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx3584m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC\norg.gradle.workers.max=2\norg.gradle.daemon=false\norg.gradle.caching=true\n' >> "$RUNNER_TEMP/branch-source/gradle.properties"
           sed -i 's/ --require-16k//' "$RUNNER_TEMP/branch-source/scripts/cinema_sources/branch_build_universal.sh"
+      - name: Integrate pinned FR-Badges preset and mobile browser login
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/branch-source"
+          revision="58f574e9a34d402d423fc6d344c3b2bd777b42ae"
+          base="https://raw.githubusercontent.com/farizmohd70/FR-Badges/$revision"
+          mkdir -p "$root/app/src/main/res/raw" "$root/app/src/main/assets/third-party"
+          curl --fail --silent --show-error --location --retry 3 "$base/badges-minimal.json" -o "$root/app/src/main/res/raw/branch_fr_badges.json"
+          curl --fail --silent --show-error --location --retry 3 "$base/LICENSE" -o "$root/app/src/main/assets/third-party/FR-Badges-LICENSE.txt"
+          test "$(git hash-object "$root/app/src/main/res/raw/branch_fr_badges.json")" = 2126b49cf03ce5a685bb34618a1f6dff682e49d1
+          test "$(git hash-object "$root/app/src/main/assets/third-party/FR-Badges-LICENSE.txt")" = e3fff8e1fb8ae4127f74f49ce641ba4452cedf31
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          src = root / "app/src/main/java/com/nuvio/tv"
+          def patch(file, old, new):
+              content = file.read_text(encoding="utf-8")
+              if content.count(old) != 1:
+                  raise RuntimeError(f"Expected one patch anchor in {file.name}: {old[:95]}")
+              file.write_text(content.replace(old, new, 1), encoding="utf-8")
+
+          # Validate the pinned manifest and make image URLs immutable.
+          raw = root / "app/src/main/res/raw/branch_fr_badges.json"
+          manifest = json.loads(raw.read_text(encoding="utf-8"))
+          assert len(manifest["filters"]) == 260
+          assert sum(1 for x in manifest["filters"] if x.get("isEnabled", True)) == 220
+          prefix = "https://raw.githubusercontent.com/farizmohd70/FR-Badges/main/"
+          pinned = "https://raw.githubusercontent.com/farizmohd70/FR-Badges/58f574e9a34d402d423fc6d344c3b2bd777b42ae/"
+          for badge in manifest["filters"]:
+              assert badge["imageURL"].startswith(prefix), "Unexpected badge asset origin"
+              badge["imageURL"] = pinned + badge["imageURL"][len(prefix):]
+          raw.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",",":")), encoding="utf-8")
+
+          # Seed the existing import once; preserve existing imports and honor removals.
+          p = src / "data/local/StreamBadgeSettingsDataStore.kt"
+          patch(p, 'private val profileManager: ProfileManager\n)', '''private val profileManager: ProfileManager,
+              @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context
+          )''')
+          patch(p, 'private val streamBadgeRulesKey = stringPreferencesKey("stream_badge_rules")',
+                '''private val streamBadgeRulesKey = stringPreferencesKey("stream_badge_rules")
+              private val frBadgePresetInitializedKey = booleanPreferencesKey("branch_fr_badges_initialized_v1")''')
+          patch(p, 'factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }',
+                '''factory.get(pid, FEATURE).data.onStart {
+                      migrateProfile(pid)
+                      seedFrBadgePreset(pid)
+                  }''')
+          patch(p, '    private fun parseStreamBadgeRules(value: String?): StreamBadgeRules? {',
+                '''    // One-time default. Explicitly preserve migrated/custom imports and never reinstall a removed preset.
+              private suspend fun seedFrBadgePreset(profileId: Int) {
+                  val current = store(profileId).data.first()
+                  if (current[frBadgePresetInitializedKey] == true) return
+                  if (current[streamBadgeRulesKey] != null) {
+                      store(profileId).edit { it[frBadgePresetInitializedKey] = true }
+                      return
+                  }
+                  val url = "https://raw.githubusercontent.com/farizmohd70/FR-Badges/58f574e9a34d402d423fc6d344c3b2bd777b42ae/badges-minimal.json"
+                  val imported = try {
+                      val payload = context.resources.openRawResource(com.nuvio.tv.R.raw.branch_fr_badges)
+                          .bufferedReader(Charsets.UTF_8).use { it.readText() }
+                      com.nuvio.tv.core.streams.StreamBadgeRulesParser.parse(url, payload)
+                  } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                      throw cancelled
+                  } catch (error: Exception) {
+                      android.util.Log.w("StreamBadgeSettings", "FR-Badges preset unavailable", error)
+                      return
+                  }
+                  store(profileId).edit { prefs ->
+                      if (prefs[frBadgePresetInitializedKey] != true) {
+                          if (prefs[streamBadgeRulesKey] == null) {
+                              prefs[streamBadgeRulesKey] = json.encodeToString(StreamBadgeRules(imports = listOf(imported)).normalized())
+                          }
+                          prefs[frBadgePresetInitializedKey] = true
+                      }
+                  }
+              }
+
+              private fun parseStreamBadgeRules(value: String?): StreamBadgeRules? {''')
+
+          # On dedicated phones, use the existing device authorization URL without displaying a QR graphic.
+          # Native email form remains available only when the configured backend supports it.
+          p = src / "ui/screens/account/AuthQrSignInScreen.kt"
+          patch(p, '''            } else if (useEmailLogin) {
+                          stringResource(R.string.auth_email_instruction)
+                      } else {
+                          stringResource(R.string.auth_qr_scan_instruction)''',
+                '''            } else if (useEmailLogin) {
+                          stringResource(R.string.auth_email_instruction)
+                      } else if (BuildConfig.BRANCH_TARGET == "mobile") {
+                          "Sign in securely in your browser, then return to Branch."
+                      } else {
+                          stringResource(R.string.auth_qr_scan_instruction)''')
+          patch(p, '''        } else {
+                      AuthQrCodeBlock(uiState = uiState)
+                  }''',
+                '''        } else if (BuildConfig.BRANCH_TARGET == "mobile") {
+                      BranchMobileBrowserLogin(uiState)
+                  } else {
+                      AuthQrCodeBlock(uiState = uiState)
+                  }''')
+          patch(p, '''@Composable
+          private fun AuthQrCodeBlock(''',
+                '''@Composable
+          private fun BranchMobileBrowserLogin(uiState: AccountUiState) {
+              val context = LocalContext.current
+              val url = listOfNotNull(uiState.qrLoginUrl, uiState.qrLoginVerificationUri).firstOrNull {
+                  val uri = Uri.parse(it)
+                  uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+              }
+              var openError by remember(url) { mutableStateOf(false) }
+              Button(
+                  onClick = {
+                      val target = url ?: return@Button
+                      openError = runCatching {
+                          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                      }.isFailure
+                  },
+                  enabled = url != null && !uiState.isLoading,
+                  modifier = Modifier.fillMaxWidth()
+              ) {
+                  Text(if (uiState.isLoading) "Preparing secure login…" else "Sign in using browser")
+              }
+              if (openError) {
+                  Text("Could not open the browser. Use the login address and code below.",
+                      color = AuthTextSecondary, textAlign = TextAlign.Center)
+              }
+              AuthQrManualCodeDetails(
+                  verificationUri = uiState.qrLoginVerificationUri,
+                  qrLoginCode = uiState.qrLoginUserCode,
+                  expiresAtMillis = uiState.qrLoginExpiresAtMillis,
+                  isLoading = uiState.isLoading
+              )
+              Spacer(modifier = Modifier.height(12.dp))
+              AuthTermsAcknowledgement()
+              uiState.error?.let { Text(it, color = Color(0xFFFF6E6E), textAlign = TextAlign.Center) }
+          }
+
+          @Composable
+          private fun AuthQrCodeBlock(''')
+          print("FR-Badges preset and mobile browser login prepared.")
+          PY
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
@@ -295,7 +438,7 @@ jobs:
           - Branch-TV-64bit.apk: arm64-v8a, TV mode
           - Branch-Mobile-64bit.apk: arm64-v8a, mobile mode
 
-          Test-signed APKs, not production release signing. Dedicated onboarding defaults and source Help references are included. Real-device testing, complete provider compatibility and 16 KB native library compatibility remain separate verification tasks. Manual login depends on the account backend's advertised capabilities. A different test signing certificate may require uninstalling the previous test build.
+          Test-signed APKs, not production release signing. Dedicated onboarding defaults and source Help references are included. FR-Badges Minimal Lite (220 active filters) is seeded once without replacing existing imports. Badge graphics load on demand. Mobile uses browser-based authorization rather than displaying a QR graphic; TV retains QR login. Direct email/password depends on server capabilities. Real-device testing, complete provider compatibility and 16 KB native library compatibility remain separate verification tasks. Manual login depends on the account backend's advertised capabilities. A different test signing certificate may require uninstalling the previous test build.
 
           Verification and SHA-256 checksums included. Source: this repository and the pinned upstream source and patches described by the build workflow.
           EOF
