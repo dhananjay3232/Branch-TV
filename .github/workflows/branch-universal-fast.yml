@@ -545,7 +545,7 @@ jobs:
           # the app with another project. All non-primary destinations remain reachable.
           main = src / "MainActivity.kt"
           change(main, "import androidx.compose.material.icons.filled.Home\n",
-                 "import androidx.compose.material.icons.filled.Home\nimport androidx.compose.material.icons.filled.MoreHoriz\n")
+                 "import androidx.compose.material.icons.filled.Home\nimport androidx.compose.material.icons.filled.MoreHoriz\nimport androidx.compose.material3.NavigationBarItem\n")
           change(main, """                                if (modernSidebarEnabled) {
                                               ModernSidebarScaffold(""",
                  """                                if (BuildConfig.BRANCH_TARGET == "mobile") {
@@ -618,7 +618,7 @@ jobs:
                           ) {
                               primary.forEach { item ->
                                   val selected = currentRoute == item.route
-                                  androidx.compose.material3.NavigationBarItem(
+                                  NavigationBarItem(
                                       selected = selected,
                                       onClick = { choose(item) },
                                       icon = {
@@ -631,7 +631,7 @@ jobs:
                                   )
                               }
                               val secondarySelected = secondary.any { it.route == currentRoute }
-                              androidx.compose.material3.NavigationBarItem(
+                              NavigationBarItem(
                                   selected = moreOpen || secondarySelected,
                                   onClick = { moreOpen = !moreOpen },
                                   icon = { androidx.compose.material3.Icon(Icons.Filled.MoreHoriz, contentDescription = "More") },
