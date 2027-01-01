@@ -1192,6 +1192,412 @@ class BranchSourceDiscoveryTest {
 ''',encoding='utf-8')
 
 
+def integrate_repository_store(m):
+    """Expose the existing repository parser and signed updater to Branch Mobile."""
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
+    ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+    host=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal/BranchMobileHost.kt'
+    # Network work must not hold the monitor that UI cancellation uses.
+    change(host,'    @Synchronized fun clearReview() { signedReview = null }','''    data class RepositoryCandidate(val index: Int, val name: String, val format: String)
+    data class RepositoryPreview(val token: String, val candidates: List<RepositoryCandidate>)
+    private var generation = 0L
+    private var repositoryReview: Pair<String,BranchRepositoryImport.Preview>? = null
+    @Synchronized fun clearReview() {
+        generation++
+        signedReview = null
+        repositoryReview = null
+    }
+    private fun newReview(): Long = synchronized(this) {
+        clearReview()
+        generation
+    }
+    private fun current(epoch: Long, active: () -> Boolean): Boolean =
+        active() && synchronized(this) { generation == epoch }
+
+    fun availableLegacyFormats(): List<Pair<String,String>> =
+        BranchNativeFormat.entries.mapNotNull { format ->
+            val legacy = format.importFormat ?: return@mapNotNull null
+            if (engine.signedRuntimePlan(format)?.unavailable?.isEmpty() == true) format.key to legacy.label else null
+        }
+
+    fun discoverRepository(profile: Int, url: String, active: () -> Boolean): RepositoryPreview {
+        val epoch = newReview()
+        val preview = engine.discoverRepository(profile,url) { current(epoch,active) }
+        val token = java.util.UUID.randomUUID().toString()
+        synchronized(this) {
+            check(current(epoch,active))
+            repositoryReview = token to preview
+        }
+        return RepositoryPreview(token,preview.candidates.mapIndexedNotNull { index, candidate ->
+            if (engine.signedRuntimePlan(candidate.draft.format)?.unavailable?.isEmpty() == true)
+                RepositoryCandidate(index,candidate.name,candidate.draft.format.key) else null
+        })
+    }
+
+    fun prepareCandidate(profile: Int, token: String, index: Int, active: () -> Boolean): SignedPreview {
+        val (epoch, preview) = synchronized(this) {
+            val (stored, preview) = repositoryReview ?: error("Reopen the repository")
+            require(stored == token && preview.profile == profile && index in preview.candidates.indices)
+            generation to preview
+        }
+        val review = engine.prepareRepositoryCandidate(preview,index) { current(epoch,active) }
+        return publishReview(epoch,review,active)
+    }
+
+    fun checkSignedUpdate(profile: Int, provider: String, active: () -> Boolean): String =
+        engine.checkSignedUpdate(profile,provider,active).state.name
+
+    fun signedUpdateAvailable(profile: Int, provider: String): Boolean =
+        engine.signedPlugins(profile).any { it.provider == provider && it.updateUrl != null && it.enabled }
+
+    private fun publishReview(epoch: Long, review: BranchPluginReview, active: () -> Boolean): SignedPreview {
+        val token = java.util.UUID.randomUUID().toString()
+        synchronized(this) {
+            check(current(epoch,active))
+            signedReview = token to review
+        }
+        val manifest = review.manifest
+        return SignedPreview(token, listOf(
+            "Provider: ${manifest.providerId}  ${manifest.version}",
+            "Runtime: ${manifest.runtime.label}",
+            "Format: ${manifest.format.key}",
+            "Signer fingerprint: ${review.fingerprint}",
+            "New signer: ${review.newSigner}",
+            "Operations: ${manifest.operations.joinToString()}",
+            "Allowed origins: ${manifest.origins.joinToString()}",
+            "Source: ${review.directSource ?: "Publisher signed package"}",
+            "Artifact SHA-256: ${manifest.artifactSha256}",
+            if (review.directSource != null) "Locally sealed source; publisher identity is not certified" else ""
+        ).filter { it.isNotBlank() }.joinToString("\\n"), review.updateCandidate != null)
+    }''')
+    change(host,'data class SignedPreview(val token: String, val details: String)','data class SignedPreview(val token: String, val details: String, val canUpdate: Boolean)')
+    s=host.read_text()
+    start=s.index('    @Synchronized fun prepareSigned(')
+    end=s.index('    suspend fun approveSigned(',start)
+    s=s[:start]+'''    fun prepareSigned(profile: Int, url: String, bytes: ByteArray?, key: String, fingerprint: String, active: () -> Boolean): SignedPreview {
+        val epoch = newReview()
+        val review = engine.prepareSignedPackage(profile,bytes ?: engine.downloadSignedPackage(url),key,fingerprint,url.takeIf { bytes == null }) { current(epoch,active) }
+        return publishReview(epoch,review,active)
+    }
+'''+s[end:]
+    host.write_text(s)
+    change(host,'suspend fun approveSigned(profile: Int, token: String, active: () -> Boolean, register: suspend (String) -> Boolean)','suspend fun approveSigned(profile: Int, token: String, allowUpdates: Boolean, active: () -> Boolean, register: suspend (String) -> Boolean)')
+    change(host,'engine.approveSignedPackage(review,false,active,register)','engine.approveSignedPackage(review,allowUpdates && review.updateCandidate != null,active,register)')
+    bridge=common/'features/addons/BranchSourceBridge.kt'
+    change(bridge,'internal data class BranchSignedReview(val token: String, val details: String)','internal data class BranchSignedReview(val token: String, val details: String, val canUpdate: Boolean = false)')
+    change(bridge,'internal expect suspend fun approveBranchSigned(token: String): AddAddonResult','internal expect suspend fun approveBranchSigned(token: String, allowUpdates: Boolean = false): AddAddonResult')
+    with bridge.open('a') as f:f.write('''
+internal data class BranchRepositoryCandidate(val index: Int, val name: String, val format: String)
+internal data class BranchRepositoryPreview(val token: String, val candidates: List<BranchRepositoryCandidate>)
+internal expect suspend fun discoverBranchRepository(url: String): BranchRepositoryPreview
+internal expect suspend fun prepareBranchCandidate(token: String,index: Int): BranchSignedReview
+internal expect suspend fun checkBranchSignedUpdate(manifestUrl: String): String
+''')
+    bridge=android/'features/addons/BranchSourceBridge.kt'
+    change(bridge,'BranchNativeFormat.entries.mapNotNull { f -> f.importFormat?.let { f.key to it.label } } + ("branch-signed" to "Signed Branch plugin (.branchpkg)")','BranchMobileRuntime.sourceFormats()')
+    change(bridge,'internal actual suspend fun approveBranchSigned(token: String): AddAddonResult = BranchMobileRuntime.approveSigned(token)','internal actual suspend fun approveBranchSigned(token: String, allowUpdates: Boolean): AddAddonResult = BranchMobileRuntime.approveSigned(token,allowUpdates)')
+    with bridge.open('a') as f:f.write('''
+internal actual suspend fun discoverBranchRepository(url: String): BranchRepositoryPreview =
+    BranchMobileRuntime.discoverRepository(url)
+internal actual suspend fun prepareBranchCandidate(token: String,index: Int): BranchSignedReview =
+    BranchMobileRuntime.prepareCandidate(token,index)
+internal actual suspend fun checkBranchSignedUpdate(manifestUrl: String): String =
+    BranchMobileRuntime.checkSignedUpdate(manifestUrl)
+''')
+    bridge=ios/'features/addons/BranchSourceBridge.kt'
+    change(bridge,'internal actual suspend fun approveBranchSigned(token: String): AddAddonResult','internal actual suspend fun approveBranchSigned(token: String, allowUpdates: Boolean): AddAddonResult')
+    with bridge.open('a') as f:f.write('''
+internal actual suspend fun discoverBranchRepository(url: String): BranchRepositoryPreview = error("Android source runtime required")
+internal actual suspend fun prepareBranchCandidate(token: String,index: Int): BranchSignedReview = error("Android source runtime required")
+internal actual suspend fun checkBranchSignedUpdate(manifestUrl: String): String = "Android source runtime required"
+''')
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(runtime,'import com.nuvio.app.features.addons.BranchSignedReview','''import com.nuvio.app.features.addons.BranchSignedReview
+import com.nuvio.app.features.addons.BranchRepositoryPreview
+import com.nuvio.app.features.addons.BranchRepositoryCandidate
+import kotlinx.coroutines.Job
+import kotlin.coroutines.coroutineContext''')
+    change(runtime,'BranchSignedReview(review.token,review.details)','BranchSignedReview(review.token,review.details,review.canUpdate)')
+    change(runtime,'suspend fun approveSigned(token: String): AddAddonResult','suspend fun approveSigned(token: String, allowUpdates: Boolean): AddAddonResult')
+    change(runtime,'engine.approveSigned(id,token,{ profile()==id })','engine.approveSigned(id,token,allowUpdates,{ profile()==id })')
+    change(runtime,'    fun cancelSigned() { host?.clearReview() }','''    fun sourceFormats(): List<Pair<String,String>> = host?.let {
+        it.availableLegacyFormats() + ("branch-signed" to "Signed Branch plugin (.branchpkg)")
+    } ?: emptyList()
+
+    private fun writableProfile(): Int {
+        val active = ProfileRepository.state.value.activeProfile ?: error("Choose a profile first")
+        require(active.profileIndex == 1 || !active.usesPrimaryAddons) { "Install from the primary profile" }
+        return profile(true) ?: error("Sign in and select a profile first")
+    }
+
+    suspend fun discoverRepository(url: String): BranchRepositoryPreview = installMutex.withLock {
+        val engine = host ?: error("Branch Giant Engine not ready")
+        val id = writableProfile()
+        val job = coroutineContext[Job]
+        val review = withContext(Dispatchers.IO) {
+            engine.discoverRepository(id,url.trim()) { profile() == id && job?.isActive != false }
+        }
+        BranchRepositoryPreview(review.token,review.candidates.map {
+            BranchRepositoryCandidate(it.index,it.name,it.format)
+        })
+    }
+
+    suspend fun prepareCandidate(token: String,index: Int): BranchSignedReview = installMutex.withLock {
+        val engine = host ?: error("Branch Giant Engine not ready")
+        val id = writableProfile()
+        val job = coroutineContext[Job]
+        val review = withContext(Dispatchers.IO) {
+            engine.prepareCandidate(id,token,index) { profile() == id && job?.isActive != false }
+        }
+        BranchSignedReview(review.token,review.details,review.canUpdate)
+    }
+
+    suspend fun checkSignedUpdate(manifestUrl: String): String = installMutex.withLock {
+        val engine = host ?: return@withLock "Engine unavailable"
+        val id = profile() ?: return@withLock "Choose a profile first"
+        val prefix = "https://branch-local.invalid/signed/"
+        if (!manifestUrl.startsWith(prefix) || !manifestUrl.endsWith("/manifest.json"))
+            return@withLock "Not a signed Branch provider"
+        val provider = manifestUrl.removePrefix(prefix).removeSuffix("/manifest.json")
+        if (!provider.matches(Regex("[A-Za-z0-9_.-]{1,160}"))) return@withLock "Invalid provider identity"
+        if (!registered(manifestUrl.removeSuffix("/manifest.json"))) return@withLock "Enable the installed provider first"
+        val active = ProfileRepository.state.value.activeProfile ?: return@withLock "Choose a profile first"
+        if (active.profileIndex != 1 && active.usesPrimaryAddons) return@withLock "Update from the primary profile"
+        val job = coroutineContext[Job]
+        val state = withContext(Dispatchers.IO) {
+            if (!engine.signedUpdateAvailable(id,provider)) "NO_FEED"
+            else engine.checkSignedUpdate(id,provider) { profile() == id && job?.isActive != false }
+        }
+        if (state == "UPDATED" && profile() == id) AddonRepository.refreshAddon(manifestUrl,true)
+        when (state) {
+            "UPDATED" -> "Verified update installed"
+            "CURRENT" -> "Already up to date"
+            "REVIEW_REQUIRED" -> "New version requires manual signature or permission review"
+            "NO_FEED" -> "No approved update feed; import the new signed package manually"
+            else -> "Update not installed: $state"
+        }
+    }
+    fun cancelSigned() { host?.clearReview() }''')
+    # The legacy importer retains its layout and security review.
+    screen=common/'features/addons/AddonsScreen.kt'
+    change(screen,'    signedReview?.let { review ->','''    signedReview?.let { review ->
+        var allowUpdates by remember(review.token) { mutableStateOf(false) }''')
+    change(screen,'text = { Text(review.details) },','''text = {
+                Column {
+                    Text(review.details)
+                    if (review.canUpdate) Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Checkbox(checked = allowUpdates, onCheckedChange = { allowUpdates = it })
+                        Text("Allow verified updates from this package URL")
+                    }
+                }
+            },''')
+    change(screen,'approveBranchSigned(review.token)','approveBranchSigned(review.token,allowUpdates)')
+    store=common/'features/addons/BranchExtensionStore.kt'
+    change(store,'import androidx.compose.foundation.layout.padding','''import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import coil3.compose.AsyncImage''')
+    change(store,'private val bundledSources = listOf','''// Publisher-owned app icon resources, referenced for identification only.
+private val appIcons = mapOf(
+    "Stremio" to "https://raw.githubusercontent.com/Stremio/stremio-web/e5a556f9b4b08bdcc61583029b44ae2835f7e5dd/assets/images/stremio_symbol.png",
+    "Nuvio" to "https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/e0fe0adc41050bce3c66bd90e6e314f49c80a2ca/composeApp/src/androidMain/res/mipmap-hdpi/ic_launcher.webp",
+    "Miru" to "https://raw.githubusercontent.com/miru-project/miru-app/b252133227750d0a5b9f1f24d28fcc581df9c860/assets/icon/logo.png",
+    "CloudStream" to "https://raw.githubusercontent.com/recloudstream/cloudstream/4db8283008cabc08a001db4d5d2735051cd3fd9c/app/src/main/res/mipmap-hdpi/ic_launcher.png",
+    "Flixclusive" to "https://raw.githubusercontent.com/flixclusiveorg/Flixclusive/38b4d87ef7e38b717bcdd4f368a756c9583c7063/core/presentation/mobile/src/main/res/mipmap-hdpi/ic_launcher.png",
+    "Vega" to "https://raw.githubusercontent.com/vega-org/vega-app/a826886bfc3f803d578a11b1c1ac914444abcddf/assets/adaptive_icon.png",
+)
+
+private val bundledSources = listOf''')
+    change(store,'    suspend fun discover(): List<BranchStoreEntry> {','''    // The official Miru index describes source files but is not itself executable.
+    // Only individual video modules with matching package/file identity are offered.
+    internal fun parseMiruDirectory(payload: String): List<BranchStoreEntry> {
+        require(payload.length <= 1_000_000)
+        val rows = Json.parseToJsonElement(payload) as? JsonArray ?: error("Invalid Miru directory")
+        return rows.take(1000).mapNotNull { value ->
+            val row = obj(value) ?: return@mapNotNull null
+            if (str(row["type"]) != "bangumi" || str(row["nsfw"]) == "true") return@mapNotNull null
+            val id = str(row["package"])
+            val name = str(row["name"]).trim().take(120)
+            val file = str(row["url"])
+            if (name.isBlank() || !id.matches(Regex("[A-Za-z0-9._-]{1,100}")) ||
+                id == "." || id == ".." || file != "$id.js") return@mapNotNull null
+            BranchStoreEntry(name,"https://raw.githubusercontent.com/miru-project/repo/main/repo/$file",
+                "Miru",listOf("Extensions","Providers"),
+                str(row["description"]).take(500),str(row["version"]).take(80),"branch-repository")
+        }.distinctBy { it.url }.sortedBy { it.title.lowercase() }
+    }
+
+    suspend fun discoverMiru(): List<BranchStoreEntry> = parseMiruDirectory(
+        fetchAddonResponseText("https://raw.githubusercontent.com/miru-project/repo/main/index.json",true)
+    )
+
+    suspend fun discover(): List<BranchStoreEntry> {''')
+    change(store,'    var remote by remember { mutableStateOf(emptyList<BranchStoreEntry>()) }','''    var remote by remember { mutableStateOf(emptyList<BranchStoreEntry>()) }
+    var miru by remember { mutableStateOf(emptyList<BranchStoreEntry>()) }
+    var nativeRepository by remember { mutableStateOf<BranchRepositoryPreview?>(null) }
+    var nativeReview by remember { mutableStateOf<BranchSignedReview?>(null) }
+    var nativeRepositoryInput by rememberSaveable { mutableStateOf("") }
+    var nativeImport by rememberSaveable { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { cancelBranchSigned() } }''')
+    change(store,'    fun install(entry: BranchStoreEntry) {','''    fun openNativeRepository(url: String, selectSingle: Boolean = false) {
+        if (installBusy) return
+        installBusy = true
+        nativeRepository = null
+        nativeReview = null
+        scope.launch {
+            try {
+                val preview = discoverBranchRepository(url)
+                nativeRepository = preview
+                if (selectSingle && preview.candidates.size == 1) {
+                    nativeReview = prepareBranchCandidate(preview.token,preview.candidates.single().index)
+                }
+                message = "Found ${preview.candidates.size} format-eligible source(s); review required"
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "Repository could not be validated for Branch Engine" }
+            finally { installBusy = false }
+        }
+    }
+    fun selectNativeCandidate(preview: BranchRepositoryPreview, candidate: BranchRepositoryCandidate) {
+        if (installBusy) return
+        installBusy = true
+        scope.launch {
+            try { nativeReview = prepareBranchCandidate(preview.token,candidate.index) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "Source failed Branch ABI or integrity validation" }
+            finally { installBusy = false }
+        }
+    }
+    fun install(entry: BranchStoreEntry) {''')
+    change(store,'        if (installBusy) return\n        if (entry.configure) {','''        if (installBusy) return
+        if (entry.format == "branch-repository") {
+            openNativeRepository(entry.url,selectSingle = true)
+            return
+        }
+        if (entry.configure) {''')
+    change(store,'''            try { remote = BranchSourceDiscovery.discover(); message = "Discovered ${remote.size} directory entries" }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "Directory unavailable. Existing sources remain available." }
+            finally { discoveryBusy = false }''','''            try {
+                val errors = mutableListOf<String>()
+                try { remote = BranchSourceDiscovery.discover() }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { errors.add("Stremio") }
+                try { miru = BranchSourceDiscovery.discoverMiru() }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { errors.add("Miru") }
+                message = "Discovered ${remote.size + miru.size} entries" +
+                    if (errors.isEmpty()) "" else "; unavailable directories: ${errors.joinToString()}"
+            } finally { discoveryBusy = false }''')
+    change(store,'                                Icon(Icons.Rounded.Extension, contentDescription = null)','''                                val logo = appIcons[name]
+                                if (logo == null) Icon(Icons.Rounded.Extension, contentDescription = null)
+                                else AsyncImage(model = logo, contentDescription = null, modifier = Modifier.size(22.dp))''')
+    change(store,'(bundledSources + github + remote).distinctBy','(bundledSources + github + remote + miru).distinctBy')
+    change(store,'else if (entry.configure) "Configure / Import" else "Install"','else if (entry.configure) "Configure / Import" else if (entry.format == "branch-repository") "Review & install" else "Install"')
+    change(store,'Text("Refreshes live add-on manifests and plugin repositories. Signed packages require re-import of the new signed version.")','Text("Refresh manifests or check signed providers with an approved update feed.")')
+    change(store,'''                            if (updating) OutlinedButton(enabled = !addon.isRefreshing, onClick = { AddonRepository.refreshAddon(addon.manifestUrl,true) }) { Text("Refresh manifest") }''','''                            if (updating) {
+                                if (addon.manifestUrl.startsWith("https://branch-local.invalid/signed/")) {
+                                    OutlinedButton(enabled = !installBusy, onClick = {
+                                        installBusy = true
+                                        scope.launch {
+                                            try { message = checkBranchSignedUpdate(addon.manifestUrl) }
+                                            catch (e: CancellationException) { throw e }
+                                            catch (_: Exception) { message = "Signed update failed validation" }
+                                            finally { installBusy = false }
+                                        }
+                                    }) { Text("Check signed update") }
+                                } else OutlinedButton(enabled = !addon.isRefreshing, onClick = {
+                                    AddonRepository.refreshAddon(addon.manifestUrl,true)
+                                }) { Text("Refresh manifest") }
+                            }''')
+    change(store,'FilterChip(selected = !pluginImport,onClick = { pluginImport = false },label = { Text("Add-on / Branch extension") })','''FilterChip(selected = !pluginImport && !nativeImport,onClick = { pluginImport = false; nativeImport = false },label = { Text("Add-on / Branch extension") })
+                    FilterChip(selected = nativeImport,onClick = { nativeImport = true; pluginImport = false },label = { Text("Provider repository / JS") })''')
+    change(store,'if (AppFeaturePolicy.pluginsEnabled) FilterChip(selected = pluginImport,onClick = { pluginImport = true },','if (AppFeaturePolicy.pluginsEnabled) FilterChip(selected = pluginImport,onClick = { pluginImport = true; nativeImport = false },')
+    change(store,'                if (pluginImport && AppFeaturePolicy.pluginsEnabled) {','''                if (nativeImport) {
+                    NuvioInputField(value = nativeRepositoryInput, onValueChange = { nativeRepositoryInput = it }, placeholder = "Explicit HTTPS repository JSON or JS file")
+                    Button(enabled = !installBusy && nativeRepositoryInput.isNotBlank(),onClick = {
+                        openNativeRepository(nativeRepositoryInput)
+                    }) { Text("Find providers") }
+                } else if (pluginImport && AppFeaturePolicy.pluginsEnabled) {''')
+    change(store,'importFormat = format; importUrl = ""; pluginImport = false; tab = "Import Source"','importFormat = format; importUrl = ""; pluginImport = false; nativeImport = false; tab = "Import Source"')
+    change(store,'pluginImport = true; tab = "Import Source"','pluginImport = true; nativeImport = false; tab = "Import Source"')
+    change(store,'    if (tab != "Import Source" || pluginImport) tracking?.let','    if (tab != "Import Source" || pluginImport || nativeImport) tracking?.let')
+    change(store,'    review?.let { entry ->','''    nativeRepository?.takeIf { nativeReview == null && !installBusy }?.let { preview ->
+        AlertDialog(onDismissRequest = { nativeRepository = null; cancelBranchSigned() },
+            title = { Text("Repository providers") },
+            text = {
+                androidx.compose.foundation.lazy.LazyColumn {
+                    items(preview.candidates.size) { index ->
+                        val candidate = preview.candidates[index]
+                        TextButton(onClick = { selectNativeCandidate(preview,candidate) }) {
+                            Text("${candidate.name} · ${candidate.format}")
+                        }
+                    }
+                    if (preview.candidates.isEmpty()) item { Text("No supported provider metadata found") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { nativeRepository = null; cancelBranchSigned() }) { Text("Close") } })
+    }
+    nativeReview?.let { candidate ->
+        var allowUpdates by remember(candidate.token) { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { nativeReview = null; nativeRepository = null; cancelBranchSigned() },
+            title = { Text("Review provider") },
+            text = { Column {
+                Text(candidate.details)
+                if (candidate.canUpdate) Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(checked = allowUpdates,onCheckedChange = { allowUpdates = it })
+                    Text("Allow verified updates")
+                }
+            } },
+            confirmButton = { TextButton(enabled = !installBusy,onClick = {
+                nativeReview = null; nativeRepository = null; installBusy = true
+                scope.launch {
+                    try {
+                        message = when (val result = approveBranchSigned(candidate.token,allowUpdates)) {
+                            is AddAddonResult.Success -> "Installed: ${result.manifest.name}"
+                            is AddAddonResult.Error -> result.message
+                            is AddAddonResult.TrackingConsentRequired -> {
+                                AddonRepository.requestTrackingConsent(result.manifest)
+                                "Review tracking consent"
+                            }
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { message = "Provider installation failed" }
+                    finally { installBusy = false }
+                }
+            }) { Text("Approve and install") } },
+            dismissButton = { TextButton(onClick = { nativeReview = null; nativeRepository = null; cancelBranchSigned() }) { Text("Cancel") } })
+    }
+    review?.let { entry ->''')
+    change(store,'import androidx.compose.foundation.layout.size','''import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll''')
+    change(store,'androidx.compose.foundation.lazy.LazyColumn {','androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {')
+    change(store,'text = { Column {\n                Text(candidate.details)','text = { Column(modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {\n                Text(candidate.details)')
+    change(store,'                if (sources.isEmpty() && native.isEmpty()) Text("No matching verified-format listing. Search a repository or import a source.")','''                if (group in listOf("All","Vega","Miru","Seanime","Sora","Luna","Mangayomi JS","Branch")) {
+                    OutlinedButton(onClick = {
+                        nativeImport = true; pluginImport = false; tab = "Import Source"
+                    }) { Text("Browse compatible repository / JS") }
+                }
+                if (sources.isEmpty() && native.isEmpty()) Text("No matching verified-format listing. Search a repository or import a source.")''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/addons/BranchSourceDiscoveryTest.kt'
+    change(tests,'    @Test fun rejectsUnsafeUrlsAndUnknownResources() {','''    @Test fun miruDirectoryChecksPackageAndVideoType() {
+        val input = """[
+            {"name":"Example","package":"example.org","url":"example.org.js","type":"bangumi","version":"1.0","nsfw":"false"},
+            {"name":"Manga","package":"manga.org","url":"manga.org.js","type":"manga"},
+            {"name":"Bad path","package":"example.org","url":"../example.org.js","type":"bangumi"},
+            {"name":"Adult","package":"adult.org","url":"adult.org.js","type":"bangumi","nsfw":"true"}
+        ]"""
+        val results = BranchSourceDiscovery.parseMiruDirectory(input)
+        assertEquals(1,results.size)
+        assertEquals("Miru",results.single().ecosystem)
+        assertEquals("branch-repository",results.single().format)
+        assertTrue(results.single().url.endsWith("/repo/example.org.js"))
+    }
+
+    @Test fun rejectsUnsafeUrlsAndUnknownResources() {''')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -1342,7 +1748,8 @@ class BranchMobileHost(context: Context) {
     integrate_branding(m,b)
     integrate_mobile_cleanup(m,b)
     integrate_extension_store(m)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, mobile email login layout and Extension Store; Android compile, full ecosystem directories, device verification and signing continuity pending'},indent=2))
+    integrate_repository_store(m)
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
