@@ -29,7 +29,7 @@ jobs:
     name: Audit original mobile UI source
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: luqmanfadlli/NuvioMobile-Enhanced
           ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
@@ -68,14 +68,14 @@ jobs:
           }, indent=2))
           print("Verified pinned original UI sources:", len(sources))
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Branch-Mobile-Original-UI-Reference-Audit
           path: original-ui-audit.json
           if-no-files-found: error
   build:
     needs: reference-audit
-    if: inputs.mode == 'build'
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build'
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -93,7 +93,12 @@ jobs:
       BRANCH_APK: ${{ matrix.apk }}
       BRANCH_COMPILE_ONLY: ${{ !inputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate publish branch
+        if: inputs.publish && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Publishing is only allowed from the main branch (current ref: $GITHUB_REF)."
+          exit 1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Require actual original-UI port before compiling
@@ -101,17 +106,17 @@ jobs:
           set -euo pipefail
           test -s mobile-ui-port/apply.py || { echo "::error::Original mobile UI port code is not integrated yet. Run audit mode until the actual adapter is implemented."; exit 1; }
           test -s mobile-ui-port/port-manifest.json || { echo "::error::Missing original UI screen mapping."; exit 1; }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: luqmanfadlli/NuvioMobile-Enhanced
           ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
           path: reference
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: Branch-Mobile-Original-UI-Reference-Audit
           path: reference-audit
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -135,7 +140,7 @@ jobs:
           test "${#fingerprint}" -eq 64
           echo "BRANCH_SIGNER_SHA256=$fingerprint" >> "$GITHUB_ENV"
           echo "Permanent mobile signing certificate verified."
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Prepare runner disk and swap
         run: |
           set -euo pipefail
@@ -207,7 +212,6 @@ jobs:
           val branchSingleAbi = providers.gradleProperty("branchSingleAbi").orNull
           require(branchSingleAbi == null || branchSingleAbi in setOf("armeabi-v7a", "arm64-v8a"))''')
           change(g, 'applicationId = "tv.branch.tv"', 'applicationId = if (branchTarget == "mobile") "tv.branch.mobile" else "tv.branch.tv"\n        buildConfigField("String", "BRANCH_TARGET", "\\"$branchTarget\\"")')
-          # The pinned source has evolved: replace the ABI splits block as a unit.
           gradle = g.read_text(encoding="utf-8")
           split_pattern = re.compile(r"(?ms)^    splits\s*\{\s*\n        abi\s*\{.*?^        \}[ \t]*\n    \}")
           replacement = '''    splits {
@@ -250,9 +254,8 @@ jobs:
                  'val layoutName = when (com.nuvio.tv.BuildConfig.BRANCH_TARGET) { "mobile" -> HomeLayout.MODERN.name; "tv" -> HomeLayout.CINEMA.name; else -> prefs[layoutKey] ?: HomeLayout.CINEMA.name }')
           change(src / "data/local/LayoutPreferenceDataStore.kt",
                  '        prefs[hasChosenKey] ?: false\n    }',
-                 '        com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto" || (prefs[hasChosenKey] ?: false)\n    }')  # only selection-flow anchor, validated below
+                 '        com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto" || (prefs[hasChosenKey] ?: false)\n    }')
 
-          # Add help references in existing About/Settings section; do not imply execution compatibility.
           about = src / "ui/screens/settings/AboutScreen.kt"
           build_number = os.environ["GITHUB_RUN_ID"]
           assert build_number.isdigit() and 0 < int(build_number) <= 2147483647
@@ -329,7 +332,6 @@ jobs:
                   raise RuntimeError(f"Expected one patch anchor in {file.name}: {old[:95]}")
               file.write_text(content.replace(old, new, 1), encoding="utf-8")
 
-          # Validate the pinned manifest and make image URLs immutable.
           raw = root / "app/src/main/res/raw/branch_fr_badges.json"
           manifest = json.loads(raw.read_text(encoding="utf-8"))
           assert len(manifest["filters"]) == 260
@@ -341,7 +343,6 @@ jobs:
               badge["imageURL"] = pinned + badge["imageURL"][len(prefix):]
           raw.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",",":")), encoding="utf-8")
 
-          # Seed the existing import once; preserve existing imports and honor removals.
           p = src / "data/local/StreamBadgeSettingsDataStore.kt"
           patch(p, 'private val profileManager: ProfileManager\n)', '''private val profileManager: ProfileManager,
               @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context
@@ -386,8 +387,6 @@ jobs:
 
               private fun parseStreamBadgeRules(value: String?): StreamBadgeRules? {''')
 
-          # On dedicated phones, use the existing device authorization URL without displaying a QR graphic.
-          # Native email form remains available only when the configured backend supports it.
           p = src / "ui/screens/account/AuthQrSignInScreen.kt"
           patch(p, '''            } else if (useEmailLogin) {
                           stringResource(R.string.auth_email_instruction)
@@ -479,7 +478,7 @@ jobs:
           print("Original UI port files and engine/badge preservation checked; visual/device testing still required.")
           PY
       - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: ''
       - name: Install pinned Android toolchain
@@ -513,28 +512,33 @@ jobs:
               break
             fi
           done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[] | select(.tagName | startswith("branch-test-") or startswith("branch-mobile-")) | .tagName')
-          test -n "$tag"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'Branch-Mobile-64bit*.apk' --dir "$previous"
-          export BRANCH_PREVIOUS_TAG="$tag"
+          if [ -n "$tag" ]; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'Branch-Mobile-64bit*.apk' --dir "$previous"
+          fi
+          export BRANCH_PREVIOUS_TAG="${tag:-none}"
           python3 - <<'PY'
           import os, pathlib, re, subprocess
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
           files = list((temp / "branch-previous").glob("Branch-Mobile-64bit*.apk"))
-          assert len(files) == 1, f"Expected one previous mobile APK, found {files}"
-          apk = files[0]
-          tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
-          meta = subprocess.check_output([str(tools/"aapt"), "dump", "badging", str(apk)], text=True)
-          assert "package: name='tv.branch.mobile.debug'" in meta
-          previous_version = int(re.search(r"versionCode='(\d+)'", meta).group(1))
-          cert = subprocess.check_output([str(tools/"apksigner"), "verify", "--print-certs", str(apk)], text=True)
-          previous_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
           compile_only = os.environ["BRANCH_COMPILE_ONLY"].lower() == "true"
-          same = previous_cert == os.environ.get("BRANCH_SIGNER_SHA256")
-          if not compile_only and not same:
-              # Once the permanent key is published, do not permit another
-              # rotation simply via a workflow button.
-              assert not os.environ["BRANCH_PREVIOUS_TAG"].startswith("branch-mobile-"), "Permanent mobile signing key changed; restore the original key."
-              assert os.environ["BRANCH_ALLOW_SIGNING_MIGRATION"].lower() == "true", "Old signer is different. Recover it or explicitly approve the one-time migration."
+          if files:
+              assert len(files) == 1, f"Expected one previous mobile APK, found {files}"
+              apk = files[0]
+              tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+              meta = subprocess.check_output([str(tools/"aapt"), "dump", "badging", str(apk)], text=True)
+              assert "package: name='tv.branch.mobile.debug'" in meta
+              previous_version = int(re.search(r"versionCode='(\d+)'", meta).group(1))
+              cert = subprocess.check_output([str(tools/"apksigner"), "verify", "--print-certs", str(apk)], text=True)
+              previous_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
+              same = previous_cert == os.environ.get("BRANCH_SIGNER_SHA256")
+              if not compile_only and not same:
+                  assert not os.environ["BRANCH_PREVIOUS_TAG"].startswith("branch-mobile-"), "Permanent mobile signing key changed; restore the original key."
+                  assert os.environ["BRANCH_ALLOW_SIGNING_MIGRATION"].lower() == "true", "Old signer is different. Recover it or explicitly approve the one-time migration."
+          else:
+              previous_version = 0
+              previous_cert = "none"
+              same = True
+              print("No previous mobile release found; starting fresh version sequence.")
           gradle = temp / "branch-source/app/build.gradle.kts"
           source = gradle.read_text(encoding="utf-8")
           codes = re.findall(r"(?m)^ *versionCode\s*=\s*(\d+) *$", source)
@@ -582,8 +586,6 @@ jobs:
           assert f"versionCode='{os.environ['BRANCH_VERSION_CODE']}'" in badging
           dest = out / name
           if os.environ["BRANCH_COMPILE_ONLY"].lower() == "true":
-              # This artifact is intentionally not signed with the permanent key.
-              # Preserve it for build diagnostics; never publish or claim update compatibility.
               assert name.endswith("-UNRELEASED.apk")
               shutil.copy2(apk, dest)
               with (out / f"verification-{name}.txt").open("w", encoding="utf-8") as f:
@@ -602,7 +604,6 @@ jobs:
           fingerprint = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
           assert fingerprint == os.environ["BRANCH_SIGNER_SHA256"], "Wrong APK signing key"
           same = fingerprint == os.environ["BRANCH_PREVIOUS_CERT"]
-          # Re-check the signed output, not just the temporary debug APK.
           signed_badging = subprocess.check_output([os.environ["AAPT"], "dump", "badging", str(dest)], text=True)
           assert f"package: name='{package}'" in signed_badging
           assert f"versionCode='{os.environ['BRANCH_VERSION_CODE']}'" in signed_badging
@@ -625,7 +626,7 @@ jobs:
           free -h || true
           df -h || true
           sudo dmesg -T | tail -n 30 || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Branch-APK-${{ matrix.abi }}-${{ matrix.target }}${{ !inputs.publish && '-UNRELEASED' || '' }}
           path: |
@@ -635,12 +636,12 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    if: inputs.mode == 'build' && inputs.publish && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: Branch-APK-*
           merge-multiple: true
@@ -673,9 +674,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Prepare runner disk and swap
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          if [ ! -e /swapfile-ci ]; then
+            sudo fallocate -l 4G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile-ci
+            sudo mkswap /swapfile-ci
+            sudo swapon /swapfile-ci
+          fi
+          free -h
+          df -h
       - name: Fetch pinned original mobile source without broken submodule traversal
         run: |
           set -euo pipefail
@@ -687,12 +700,12 @@ jobs:
           git -C mobile-base checkout --detach FETCH_HEAD
           test "$(git -C mobile-base rev-parse HEAD)" = cb565881e59ea8b144bb4e5a9be34c2659dc8167
           test -s mobile-base/composeApp/libs/nuvio-libass-release.aar
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: android-actions/setup-android@v4
         with:
           packages: ''
       - name: Install mobile base Android toolchain
@@ -751,9 +764,6 @@ jobs:
         working-directory: mobile-base
         run: |
           set -euo pipefail
-          # Diagnostic version only. No published update or claim of signing compatibility.
-          # The upstream Gradle/Kotlin heaps (12 GiB + 8 GiB) are workstation settings.
-          # Bound the CI build to available memory and avoid competing Kotlin/Gradle JVMs.
           free -m
           df -h .
           ram_mib="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
@@ -795,11 +805,17 @@ jobs:
           meta=subprocess.check_output([str(aapt),'dump','badging',str(files[0])],text=True)
           assert "package: name='tv.branch.mobile.debug'" in meta
           out=pathlib.Path(os.environ['RUNNER_TEMP'])/'branch-direct-diagnostic'; out.mkdir()
-          # Only verification report is retained. Incomplete unsigned APK is never offered as an update.
+          shutil.copy2(files[0], out / 'Branch-Mobile-Direct-UNRELEASED.apk')
           (out/'verification.txt').write_text('Mobile base compiled for arm64-v8a with Branch native library.\nNot a release or proof of full provider/UI compatibility.\n'+meta)
           shutil.copy2('branch-source-inventory.json',out/'branch-source-inventory.json')
           PY
-      - uses: actions/upload-artifact@v4
+      - name: Runner diagnostics on failure
+        if: failure()
+        run: |
+          free -h || true
+          df -h || true
+          sudo dmesg -T | tail -n 30 || true
+      - uses: actions/upload-artifact@v7
         with:
           name: Branch-Mobile-Direct-Compile-Diagnostics
           path: ${{ runner.temp }}/branch-direct-diagnostic
