@@ -4,7 +4,8 @@
 
 <p>
   <a href="https://github.com/dhananjay3232/Branch-TV/releases"><img alt="Download APKs" src="https://img.shields.io/badge/DOWNLOAD-APK_RELEASES-42dca5?style=for-the-badge&logo=android&logoColor=white"></a>
-  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978"><img alt="Verified CI run: success" src="https://img.shields.io/badge/CI_BUILD-PASSED-177b59?style=for-the-badge&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423"><img alt="Published test build 14: passed" src="https://img.shields.io/badge/RELEASE_BUILD_14-PASSED-177b59?style=for-the-badge&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321"><img alt="Mobile build 15: compilation failed" src="https://img.shields.io/badge/MOBILE_BUILD_15-FAILED-b64b46?style=for-the-badge&logo=githubactions&logoColor=white"></a>
   <a href="https://github.com/gadgetcue/NuvioTV-Cinema/blob/c2e9d36075b2756ee08bafc6c1bf9cf9419ba129/LICENSE"><img alt="Upstream GPLv3" src="https://img.shields.io/badge/LICENSE-GPL--3.0-805ad5?style=for-the-badge"></a>
 </p>
 
@@ -16,23 +17,25 @@
 
 ## Download Branch
 
+**Latest published test release:** [Build #14 · 1 January 2027](https://github.com/dhananjay3232/Branch-TV/releases/tag/branch-test-14-1). The later mobile-only development changes have not been released.
+
 <div align="center">
 
-<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_TV-32--BIT-23b887?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM32 — open release downloads"></a>
-<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_TV-64--BIT-7153cf?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM64 — open release downloads"></a>
-<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_MOBILE-64--BIT-197ac9?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Mobile ARM64 — open release downloads"></a>
+<a href="https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-TV-32bit.apk"><img src="https://img.shields.io/badge/ANDROID_TV-32--BIT-23b887?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM32 — download Build 14 APK"></a>
+<a href="https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-TV-64bit.apk"><img src="https://img.shields.io/badge/ANDROID_TV-64--BIT-7153cf?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM64 — download Build 14 APK"></a>
+<a href="https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-Mobile-64bit.apk"><img src="https://img.shields.io/badge/ANDROID_MOBILE-64--BIT-197ac9?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Mobile ARM64 — download Build 14 APK"></a>
 
 </div>
 
 Choose the APK that matches your device's operating system ABI. A 64-bit processor does not necessarily mean a TV runs a 64-bit Android OS.
 
-| Edition | APK | Architecture | Input / default mode |
-|:--|:--|:--|:--|
-| **Branch TV 32-bit** | [Branch-TV-32bit.apk](https://github.com/dhananjay3232/Branch-TV/releases) | `armeabi-v7a` | TV remote / Cinema |
-| **Branch TV 64-bit** | [Branch-TV-64bit.apk](https://github.com/dhananjay3232/Branch-TV/releases) | `arm64-v8a` | TV remote / Cinema |
-| **Branch Mobile 64-bit** | [Branch-Mobile-64bit.apk](https://github.com/dhananjay3232/Branch-TV/releases) | `arm64-v8a` | Touch / Cinema |
+| Edition | Build 14 APK | Architecture | Size | Input / mode |
+|:--|:--|:--|--:|:--|
+| **Branch TV 32-bit** | [Branch-TV-32bit.apk](https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-TV-32bit.apk) | `armeabi-v7a` | 89.71 MB | TV remote / Cinema |
+| **Branch TV 64-bit** | [Branch-TV-64bit.apk](https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-TV-64bit.apk) | `arm64-v8a` | 92.02 MB | TV remote / Cinema |
+| **Branch Mobile 64-bit** | [Branch-Mobile-64bit.apk](https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/Branch-Mobile-64bit.apk) | `arm64-v8a` | 92.03 MB | Touch / Cinema |
 
-**Build evidence:** [Successful GitHub Actions run #11](https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978) completed compilation, APK validation, artifact upload and the pre-release publishing job. The [build artifact](https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978/artifacts/18363461483) contains the three APKs, SHA-256 sums and verification report.
+**Build evidence:** [GitHub Actions run #14](https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423) completed all three independent APK build and verification jobs and the pre-release publishing job. Download [SHA-256 checksums](https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/SHA256SUMS) and the [verification report](https://github.com/dhananjay3232/Branch-TV/releases/download/branch-test-14-1/verification.txt) from the published release.
 
 > These are test-signed pre-release builds, not production-signed releases. Read the release notes and verify the checksum. An existing installation with a different signing certificate may need to be removed first. Back up your app settings before uninstalling. This is a private repository; downloads require authorized GitHub access.
 
@@ -51,10 +54,24 @@ Branch is a media client based on the open-source NuvioTV-Cinema project, extend
 | **Mobile navigation** | Touch targets and compact/portrait layouts adapted from the existing interface. |
 | **Source management** | Separate Nuvio and CloudStream repository inputs, add-on import, direct JS and repository-preview paths. |
 | **Playback** | Existing Media3 / MPV player paths, compact source rows and available source information. |
-| **Account** | QR login with fallback instructions; requires a correctly configured account backend. |
+| **Account** | TV retains QR login; Build #14 includes browser-based authorization on mobile. Direct email/password depends on the account backend. |
+| **Source badges** | Build #14 includes FR-Badges Minimal Lite (220 active filters), seeded once without replacing existing imports; graphics load on demand. |
 | **Help & support** | Source documentation references within the existing Settings/About area. |
 
 Classic and Grid layouts are mapped to Cinema by the source overlay. The separate Modern layout remains in the source; the dedicated build workflow chooses Cinema by default.
+
+### Mobile development status
+
+Build #14 includes the mobile touch repair step. Subsequent source changes add responsive mobile navigation and settings, stream search and player touch improvements, account keyboard and source installer controls, and build-number/version-code display. These later changes are **not included in a verified new APK**.
+
+| Development milestone | Verified status |
+|:--|:--|
+| [Build #14](https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423) | Three test APKs published. |
+| [Build #15](https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321) | Mobile-only compile attempt failed; no new APK published. |
+| [Build #16](https://github.com/dhananjay3232/Branch-TV/actions/runs/53109538979) | Skipped. A Kotlin `NavigationBarItem` import correction was committed without rebuilding. |
+| [Original mobile UI port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Manual, gated workflow added using the pinned GPL-licensed [NuvioMobile-Enhanced reference](https://github.com/luqmanfadlli/NuvioMobile-Enhanced/tree/cb565881e59ea8b144bb4e5a9be34c2659dc8167). No verified port build or visual parity is claimed. |
+
+Real-device testing of touch, navigation, login and playback remains necessary.
 
 ## How the Giant Engine works
 
@@ -183,9 +200,11 @@ These controls reduce risk, but are not a third-party security certification. On
 | Dedicated APKs | TV ARM32, TV ARM64, Mobile ARM64 |
 | TV test package | `tv.branch.tv.debug` |
 | Mobile test package | `tv.branch.mobile.debug` |
-| Signing | Test/debug signing; not production credentials |
+| Signing | Build #14 test/debug signing; subsequent mobile publishing requires permanent signing |
 
-This private repository stores the reproducible source overlay in checksum-verified binary chunks under `payload/`. GitHub Actions reconstructs the pinned upstream source, checks and applies the overlay and mobile-touch patch, prepares native archives, builds the dedicated variants, verifies APK package IDs, ABIs and signatures, calculates checksums and publishes a test pre-release.
+This private repository stores the reproducible source overlay in checksum-verified binary chunks under `payload/`. The published Build #14 workflow reconstructed pinned upstream source, applied the overlay and mobile-touch patch, prepared native archives, built the three dedicated variants and verified APK package IDs, ABIs and signatures before publishing the test pre-release. The current fast workflow has since been scoped to Mobile ARM64 only.
+
+**Build #14 pipeline (published release):**
 
 ```mermaid
 flowchart LR
@@ -198,13 +217,15 @@ flowchart LR
 ```
 
 <details>
-<summary><strong>Build manually from GitHub Actions</strong></summary>
+<summary><strong>Current GitHub Actions workflows</strong></summary>
 
-1. Open [Branch TV + Mobile APKs (Fast Cached)](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal-fast.yml).
-2. Run the workflow on `main`.
-3. After successful completion, open **Artifacts → Branch-Three-APK-Test**, or the generated test pre-release under [Releases](https://github.com/dhananjay3232/Branch-TV/releases).
+| Workflow | Current scope |
+|:--|:--|
+| [Branch Mobile APK (Update-safe)](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal-fast.yml) | Mobile ARM64 only. Manual release requires the permanent mobile signing key; explicitly marked compile-only pushes do not publish. |
+| [Branch Mobile – Original UI Port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Manual reference audit or mobile build mode; publishing is gated separately. |
+| [Branch TV Universal APK](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal.yml) | Separate legacy universal build workflow. |
 
-The earlier [Universal APK workflow](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal.yml) remains available as a separate workflow. This documentation update does not modify those workflows.
+For existing APK downloads, use the [published Build #14 release](https://github.com/dhananjay3232/Branch-TV/releases/tag/branch-test-14-1). The workflows listed above have not been run or modified by this README update.
 
 </details>
 
@@ -217,23 +238,24 @@ For all subsequent APK releases, use an increasing Android `versionCode` (build 
 - Confirm the generated APK package ID, signer and version code before publishing; test installation as an update without uninstalling on a representative device.
 - A higher version code alone does not override signing-key mismatches. Existing test-signed installs may require a migration if the original signing key is unavailable.
 
-This is the release policy for future builds; CI enforcement, persistent signing configuration and upgrade testing must be verified or implemented during the next build task. This documentation change does not trigger or create an APK.
+The current mobile-only workflow includes a previous-release version check and a permanent-signing gate for manual publishing. The signing key's availability and real-device upgrade behavior have not been verified here. Build #15 did not complete compilation. A workflow run number is not the Android version code. This documentation change does not trigger or create an APK.
 
 ### Verification status
 
 | Check | Status |
 |:--|:--|
-| Three dedicated APKs compiled | Passed in [run #11](https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978) |
+| Three dedicated APKs compiled | Passed in [run #14](https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423) |
+| Later mobile-only compilation | [Run #15 failed](https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321); [run #16 skipped](https://github.com/dhananjay3232/Branch-TV/actions/runs/53109538979) |
 | Package IDs, expected ABI and test signatures | Passed by the build job |
-| SHA-256 verification and pre-release publish | Passed by the publish job |
+| SHA-256 verification and pre-release publish | Passed by the Build #14 publish job |
 | Real TV and mobile installation, navigation and playback | Device verification remains separate |
 | All third-party provider / extension combinations | Not claimed |
 | 16 KB native compatibility | Review the included verification report; not universally certified |
-| Production signing | Not performed by this workflow |
+| Production signing | Build #14 is test-signed; current mobile signing gate is unverified in a successful new release |
 
 ## Credits & license
 
-**Created by Dhananjay** · Project direction: Dhananjay Enterprises.
+**Made by Dhananjay** · Project direction: Dhananjay Enterprises.
 
 AI-assisted implementation, build automation and documentation: ChatGPT (OpenAI). See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
@@ -245,6 +267,6 @@ Branch builds on the open-source [NuvioTV-Cinema](https://github.com/gadgetcue/N
 
 **Branch** — your media, your sources, one experience.
 
-[Download a test build](https://github.com/dhananjay3232/Branch-TV/releases) · [Report an issue](https://github.com/dhananjay3232/Branch-TV/issues) · [Build history](https://github.com/dhananjay3232/Branch-TV/actions)
+[Download Build #14](https://github.com/dhananjay3232/Branch-TV/releases/tag/branch-test-14-1) · [Report an issue](https://github.com/dhananjay3232/Branch-TV/issues) · [Build history](https://github.com/dhananjay3232/Branch-TV/actions)
 
 </div>
