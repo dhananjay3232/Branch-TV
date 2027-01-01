@@ -2035,6 +2035,107 @@ private class BranchSplashPlayer(
 ''')
 
 
+def integrate_supabase_config(m, b, copy_fn):
+    """Configure the public Nuvio Cloud auth backend and publishable key without breaking overrides."""
+    official = b/'gradle/official-nuvio-client.properties'
+    assert official.is_file(), official
+    parsed = {}
+    for line in official.read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        parsed[k.strip()] = v.strip()
+    official_url = parsed.get('NUVIO_SUPABASE_URL', '').rstrip('/')
+    official_key = parsed.get('NUVIO_SUPABASE_ANON_KEY', '')
+    assert official_url == 'https://api.nuvio.tv', official_url
+    assert official_key.startswith('sb_publishable_') and 'sb_secret_' not in official_key
+    copy_fn(official, m/'gradle/official-nuvio-client.properties')
+
+    gradle = m/'composeApp/build.gradle.kts'
+    change(gradle, r'''                |object SupabaseConfig {
+                |    const val URL = "${supabaseUrl.get()}"
+                |    const val ANON_KEY = "${supabaseAnonKey.get()}"
+                |    const val FALLBACK_URL = "${supabaseFallbackUrl.get()}"
+                |}''', r'''                |object SupabaseConfig {
+                |    const val URL = "${supabaseUrl.get().replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")}"
+                |    const val ANON_KEY = "${supabaseAnonKey.get().replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")}"
+                |    const val FALLBACK_URL = "${supabaseFallbackUrl.get().replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")}"
+                |}''')
+    change(gradle, '''val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generateRuntimeConfigs") {
+    outputDir.set(generatedRuntimeConfigDir)
+    localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties"))
+    appVersionName.set(releaseAppVersionName)
+    appVersionCode.set(releaseAppVersionCode)
+    supabaseUrl.set(runtimeConfigValue("NUVIO_SUPABASE_URL"))
+    supabaseAnonKey.set(runtimeConfigValue("NUVIO_SUPABASE_ANON_KEY"))
+    supabaseFallbackUrl.set(runtimeConfigValue("NUVIO_SUPABASE_FALLBACK_URL"))''', '''val officialBackendProperties = Properties().apply {
+    val file = rootProject.file("gradle/official-nuvio-client.properties")
+    require(file.isFile) { "Missing ${file.path}" }
+    file.inputStream().use(::load)
+}
+
+fun backendLayerValue(properties: Properties, name: String): String =
+    listOf("NUVIO_$name", name).firstNotNullOfOrNull { spelling ->
+        properties.getProperty(spelling)?.trim()
+            ?.takeIf { it.isNotBlank() && !it.startsWith("your_supabase_") }
+    }.orEmpty()
+
+fun resolveSupabaseBackendPair(local: Properties, official: Properties): Pair<String, String> {
+    val officialUrl = backendLayerValue(official, "SUPABASE_URL").trimEnd('/')
+    val officialKey = backendLayerValue(official, "SUPABASE_ANON_KEY")
+    require(officialUrl == "https://api.nuvio.tv" && officialKey.startsWith("sb_publishable_")) {
+        "Invalid public Nuvio Cloud client defaults"
+    }
+    val environment = Properties().apply {
+        for (name in listOf("SUPABASE_URL", "SUPABASE_ANON_KEY")) {
+            for (spelling in listOf("NUVIO_$name", name)) {
+                providers.environmentVariable(spelling).orNull?.let { setProperty(spelling, it) }
+            }
+        }
+    }
+    val layer = listOf(local, environment).firstOrNull {
+        backendLayerValue(it, "SUPABASE_URL").isNotBlank() ||
+            backendLayerValue(it, "SUPABASE_ANON_KEY").isNotBlank()
+    } ?: return officialUrl to officialKey
+    val rawUrl = backendLayerValue(layer, "SUPABASE_URL").trimEnd('/')
+    val rawKey = backendLayerValue(layer, "SUPABASE_ANON_KEY")
+    val url = rawUrl.ifBlank { if (rawKey == officialKey) officialUrl else "" }
+    val key = rawKey.ifBlank { if (url == officialUrl) officialKey else "" }
+    require(url.isNotBlank() && key.isNotBlank()) {
+        "Set NUVIO_SUPABASE_URL and NUVIO_SUPABASE_ANON_KEY together for a custom backend."
+    }
+    require(!key.startsWith("sb_secret_") && (key != officialKey || url == officialUrl)) {
+        "Use the backend's own public client key, never a secret or another backend's key."
+    }
+    return url to key
+}
+
+fun resolveSupabaseFallbackUrl(local: Properties, official: Properties): String {
+    val environment = Properties().apply {
+        for (spelling in listOf("NUVIO_SUPABASE_FALLBACK_URL", "SUPABASE_FALLBACK_URL")) {
+            providers.environmentVariable(spelling).orNull?.let { setProperty(spelling, it) }
+        }
+    }
+    return listOf(local, environment, official)
+        .firstNotNullOfOrNull { layer ->
+            backendLayerValue(layer, "SUPABASE_FALLBACK_URL").trimEnd('/').takeIf { it.isNotBlank() }
+        }.orEmpty()
+}
+
+val resolvedSupabaseBackend = resolveSupabaseBackendPair(runtimeLocalProperties, officialBackendProperties)
+val resolvedSupabaseFallbackUrl = resolveSupabaseFallbackUrl(runtimeLocalProperties, officialBackendProperties)
+
+val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generateRuntimeConfigs") {
+    outputDir.set(generatedRuntimeConfigDir)
+    localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties"))
+    appVersionName.set(releaseAppVersionName)
+    appVersionCode.set(releaseAppVersionCode)
+    supabaseUrl.set(resolvedSupabaseBackend.first)
+    supabaseAnonKey.set(resolvedSupabaseBackend.second)
+    supabaseFallbackUrl.set(resolvedSupabaseFallbackUrl)''')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -2178,6 +2279,7 @@ class BranchMobileHost(context: Context) {
     copy(a.badges_license,assets/'FR-Badges-LICENSE.txt')
     copy(m/'LICENSE',assets/'NuvioMobile-Enhanced-GPL-3.0.txt')
     (assets/'credits.txt').write_text('Branch Mobile\nMade by Dhananjay\nBranch Giant Engine\nMobile base: NuvioMobile-Enhanced, GPL-3.0, '+REF+'\n')
+    integrate_supabase_config(m,b,copy)
     integrate_remaining(m)
     integrate_signed(m)
     integrate_signed_file(m)
