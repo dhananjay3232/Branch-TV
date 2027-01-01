@@ -676,14 +676,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: luqmanfadlli/NuvioMobile-Enhanced
-          ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
-          path: mobile-base
-          persist-credentials: false
-          lfs: true
-          submodules: false
+      - name: Fetch pinned original mobile source without broken submodule traversal
+        run: |
+          set -euo pipefail
+          git init mobile-base
+          git -C mobile-base remote add origin https://github.com/luqmanfadlli/NuvioMobile-Enhanced.git
+          git -C mobile-base lfs install --local
+          git -C mobile-base fetch --depth=1 --no-recurse-submodules origin cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          git -C mobile-base lfs fetch origin cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          git -C mobile-base checkout --detach FETCH_HEAD
+          test "$(git -C mobile-base rev-parse HEAD)" = cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          test -s mobile-base/composeApp/libs/nuvio-libass-release.aar
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
