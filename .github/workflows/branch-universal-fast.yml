@@ -27,7 +27,7 @@ jobs:
     env:
       BRANCH_TARGET: ${{ matrix.target }}
       BRANCH_ABI: ${{ matrix.abi }}
-      BRANCH_APK: ${{ matrix.apk }}
+      BRANCH_APK: Branch-Mobile-64bit-Build-${{ github.run_number }}.apk
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -165,7 +165,7 @@ jobs:
                   }''')
           change(src / "data/local/LayoutPreferenceDataStore.kt",
                  'val layoutName = prefs[layoutKey] ?: HomeLayout.CINEMA.name',
-                 'val layoutName = if (com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto") HomeLayout.CINEMA.name else prefs[layoutKey] ?: HomeLayout.CINEMA.name')
+                 'val layoutName = when (com.nuvio.tv.BuildConfig.BRANCH_TARGET) { "mobile" -> HomeLayout.MODERN.name; "tv" -> HomeLayout.CINEMA.name; else -> prefs[layoutKey] ?: HomeLayout.CINEMA.name }')
           change(src / "data/local/LayoutPreferenceDataStore.kt",
                  '        prefs[hasChosenKey] ?: false\n    }',
                  '        com.nuvio.tv.BuildConfig.BRANCH_TARGET != "auto" || (prefs[hasChosenKey] ?: false)\n    }')  # only selection-flow anchor, validated below
@@ -493,6 +493,297 @@ jobs:
               ("interactionSource = interactions,\n        modifier = modifier\n            .height(33.dp).widthIn", "interactionSource = interactions,\n        modifier = modifier.branchMobileTap(onLongClick = onLongClick, onClick = onClick)\n            .height(33.dp).widthIn", 1),
           ])
           print("Existing mobile UI touch repair complete; TV modifier is a no-op.")
+          PY
+      - name: Integrate Branch mobile skin without changing Giant Engine
+        if: matrix.target == 'mobile'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/branch-source"
+          cd "$root"
+          engine="app/src/main/java/com/nuvio/tv/core/universal"
+          test -s "$engine/BranchParentEngine.kt"
+          test -s "$engine/BranchUniversalEngine.kt"
+          test -s "$engine/BranchRuntimeRegistry.kt"
+          test -s app/src/main/res/raw/branch_fr_badges.json
+          find "$engine" app/src/main/cpp/branch_native scripts/cinema_sources/provider_sdk -type f ! -path '*/__pycache__/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/branch-engine-before.sha256"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, shutil, json
+          root = Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          app = root / "app"
+          src = app / "src/main/java/com/nuvio/tv"
+          res = app / "src/main/res"
+          
+          def change(p, old, new):
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, (str(p), old[:120], s.count(old))
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          
+          # Reuse the approved Branch assets already carried by the pinned source.
+          # Only app-owned brand images are replaced. Third-party logos, provider
+          # identifiers, protocol names, URLs and required attributions stay intact.
+          banner = res / "mipmap-xxhdpi/banner_cinema.png"
+          icon = res / "mipmap-xxxhdpi/ic_launcher_cinema.png"
+          assert banner.is_file() and icon.is_file()
+          for file in (res / "drawable-nodpi").glob("app_logo_wordmark*.png"):
+              shutil.copyfile(banner, file)
+          shutil.copyfile(icon, res / "drawable-nodpi/app_logo_mark.png")
+          for p in list(res.glob("values*/strings.xml")) + list((app/"src/debug/res").glob("values*/strings.xml")):
+              s = p.read_text(encoding="utf-8")
+              for name, value in {"app_name":"Branch", "about_made_with_love":"Made by Dhananjay", "cd_nuvio_logo":"Branch"}.items():
+                  s = re.sub(r'(<string\b[^>]*\bname="' + name + r'"[^>]*>)[^<]*(</string>)', lambda m: m[1]+value+m[2], s)
+              p.write_text(s, encoding="utf-8")
+          
+          # Dedicated mobile navigation. Existing screen routes, navigation graph,
+          # account, player and source engines remain in place instead of replacing
+          # the app with another project. All non-primary destinations remain reachable.
+          main = src / "MainActivity.kt"
+          change(main, "import androidx.compose.material.icons.filled.Home\n",
+                 "import androidx.compose.material.icons.filled.Home\nimport androidx.compose.material.icons.filled.MoreHoriz\n")
+          change(main, """                                if (modernSidebarEnabled) {
+                                              ModernSidebarScaffold(""",
+                 """                                if (BuildConfig.BRANCH_TARGET == "mobile") {
+                                              BranchMobileScaffold(
+                                                  navController = navController,
+                                                  startDestination = startDestination,
+                                                  currentRoute = currentRoute,
+                                                  rootRoutes = rootRoutes,
+                                                  drawerItems = drawerItems,
+                                                  showProfileSelector = profiles.size > 1,
+                                                  onSwitchProfile = handleSwitchProfile,
+                                                  onNavigate = { optimisticRoute = it }
+                                              )
+                                          } else if (modernSidebarEnabled) {
+                                              ModernSidebarScaffold(""")
+          change(main, "@Composable\nprivate fun LegacySidebarScaffold(",
+          '''@Composable
+          private fun BranchMobileScaffold(
+              navController: NavHostController,
+              startDestination: String,
+              currentRoute: String?,
+              rootRoutes: Set<String>,
+              drawerItems: List<DrawerItem>,
+              showProfileSelector: Boolean,
+              onSwitchProfile: () -> Unit,
+              onNavigate: (String) -> Unit
+          ) {
+              val primaryRoutes = listOf(Screen.Home.route, Screen.Discover.route,
+                  Screen.Search.route, Screen.Library.route)
+              val primary = primaryRoutes.mapNotNull { route -> drawerItems.firstOrNull { it.route == route } }
+              val secondary = drawerItems.filterNot { item -> primary.any { it.route == item.route } }
+              val showNavigation = currentRoute in rootRoutes
+              val focus = remember { FocusRequester() }
+              var moreOpen by remember { mutableStateOf(false) }
+              LaunchedEffect(currentRoute) { moreOpen = false }
+              val accent = Color(0xFF54E3AA)
+              val tabColors = androidx.compose.material3.NavigationBarItemDefaults.colors(
+                  selectedIconColor = accent,
+                  selectedTextColor = accent,
+                  indicatorColor = Color(0xFF234638),
+                  unselectedIconColor = Color(0xFFB6C4BE),
+                  unselectedTextColor = Color(0xFFB6C4BE)
+              )
+              fun choose(item: DrawerItem) {
+                  moreOpen = false
+                  navigateToDrawerRoute(navController, currentRoute, item.route)
+                  onNavigate(item.route)
+              }
+              Column(Modifier.fillMaxSize()) {
+                  Box(Modifier.weight(1f).fillMaxWidth()) {
+                      CompositionLocalProvider(
+                          LocalSidebarExpanded provides false,
+                          LocalRootContentInset provides 0.dp,
+                          LocalContentFocusRequester provides focus
+                      ) {
+                          NuvioNavHost(
+                              navController = navController,
+                              startDestination = startDestination,
+                              hideBuiltInHeaders = false,
+                              discoverIsRoot = Screen.Discover.route in rootRoutes
+                          )
+                      }
+                  }
+                  if (showNavigation) {
+                      Box(Modifier.fillMaxWidth()) {
+                          androidx.compose.material3.NavigationBar(
+                              containerColor = Color(0xFF101C19),
+                              contentColor = Color.White,
+                              tonalElevation = 0.dp
+                          ) {
+                              primary.forEach { item ->
+                                  val selected = currentRoute == item.route
+                                  androidx.compose.material3.NavigationBarItem(
+                                      selected = selected,
+                                      onClick = { choose(item) },
+                                      icon = {
+                                          DrawerItemIcon(item.iconRes, item.icon, Modifier.size(23.dp),
+                                              tint = if (selected) accent else Color(0xFFB6C4BE))
+                                      },
+                                      label = { androidx.compose.material3.Text(item.label,
+                                          maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 10.sp) },
+                                      colors = tabColors
+                                  )
+                              }
+                              val secondarySelected = secondary.any { it.route == currentRoute }
+                              androidx.compose.material3.NavigationBarItem(
+                                  selected = moreOpen || secondarySelected,
+                                  onClick = { moreOpen = !moreOpen },
+                                  icon = { androidx.compose.material3.Icon(Icons.Filled.MoreHoriz, contentDescription = "More") },
+                                  label = { androidx.compose.material3.Text("More", fontSize = 10.sp) },
+                                  colors = tabColors
+                              )
+                          }
+                          androidx.compose.material3.DropdownMenu(
+                              expanded = moreOpen,
+                              onDismissRequest = { moreOpen = false },
+                              modifier = Modifier.align(Alignment.TopEnd).background(Color(0xFF182622))
+                          ) {
+                              secondary.forEach { item ->
+                                  androidx.compose.material3.DropdownMenuItem(
+                                      text = { androidx.compose.material3.Text(item.label, color = Color.White) },
+                                      leadingIcon = { DrawerItemIcon(item.iconRes, item.icon,
+                                          Modifier.size(24.dp), tint = accent) },
+                                      onClick = { choose(item) }
+                                  )
+                              }
+                              if (showProfileSelector) {
+                                  androidx.compose.material3.DropdownMenuItem(
+                                      text = { androidx.compose.material3.Text("Switch profile", color = Color.White) },
+                                      onClick = { moreOpen = false; onSwitchProfile() }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          
+          @Composable
+          private fun LegacySidebarScaffold(''')
+          # Tap-to-seek already exists. Clamp the coordinate and protect zero-size
+          # cases; don't change playback backend or introduce unrelated features.
+          player = src / "ui/screens/player/CinemaPlayerControls.kt"
+          change(player,
+                 "detectTapGestures { if (duration > 0) act.seekTo((duration * (it.x / size.width)).toLong()) }",
+                 """detectTapGestures {
+                              if (duration > 0 && size.width > 0) {
+                                  val fraction = (it.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                  act.seekTo((duration * fraction).toLong().coerceIn(0L, duration))
+                              }
+                          }""")
+          # Extract an inventory of the existing screen modules without duplicating
+          # the original code or dropping features. CI records it for diagnosis.
+          screens = src / "ui/screens"
+          inventory = {d.name: sorted(str(p.relative_to(screens)) for p in d.rglob("*.kt"))
+                       for d in sorted(screens.iterdir()) if d.is_dir()}
+          assert all(k in inventory for k in ("home","search","library","livetv","account","player","settings","stream","detail"))
+          (root / "branch-mobile-screen-inventory.json").write_text(json.dumps(inventory, indent=2), encoding="utf-8")
+          print("Branch branding and touch-first navigation integrated; existing screen files:", sum(map(len,inventory.values())))
+          
+          # The mobile edition uses the responsive modern content path and the native
+          # text-input search path, not the TV-specific on-screen keyboard.
+          p = src / "ui/screens/search/SearchScreen.kt"
+          change(p, "val cinemaSearch = LocalCinemaStyle.current",
+                 'val cinemaSearch = LocalCinemaStyle.current && com.nuvio.tv.BuildConfig.BRANCH_TARGET != "mobile"')
+          
+          # Keep all settings categories and view models, but replace the TV picture +
+          # fixed-width rail with a single phone list and a full-width detail page.
+          p = src / "ui/screens/settings/SettingsScreen.kt"
+          change(p, "val cinema = LocalCinemaStyle.current",
+                 'val cinema = LocalCinemaStyle.current || com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile"')
+          change(p, """                    onOpen = { section ->""",
+                 """                    onClose = {
+                                  if (cinemaOpen == SettingsCategory.INTEGRATION && integrationSection != IntegrationSettingsSection.Hub) {
+                                      integrationSection = IntegrationSettingsSection.Hub
+                                  } else {
+                                      cinemaOpenName = null
+                                      allowDetailAutofocus = false
+                                  }
+                              },
+                              onOpen = { section ->""")
+          p = src / "ui/screens/settings/CinemaSettingsShell.kt"
+          change(p, "import androidx.compose.foundation.background\n",
+                 "import androidx.compose.foundation.background\nimport androidx.compose.foundation.clickable\nimport androidx.compose.foundation.layout.heightIn\n")
+          change(p, """    onOpen: (SettingsSectionSpec) -> Unit,
+              detail: @Composable (SettingsCategory) -> Unit
+          ) {
+              val help""",
+                 """    onOpen: (SettingsSectionSpec) -> Unit,
+              onClose: () -> Unit = {},
+              detail: @Composable (SettingsCategory) -> Unit
+          ) {
+              if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") {
+                  Column(Modifier.fillMaxSize().background(Color(0xFF101C19))) {
+                      Row(
+                          Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                          verticalAlignment = Alignment.CenterVertically
+                      ) {
+                          if (openCategory != null) {
+                              androidx.compose.material3.IconButton(onClick = onClose) {
+                                  androidx.compose.material3.Icon(
+                                      Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Back", tint = Color.White
+                                  )
+                              }
+                          }
+                          androidx.compose.material3.Text(
+                              text = sections.firstOrNull { it.category == openCategory }?.title
+                                  ?: stringResource(R.string.nav_settings),
+                              color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.Bold
+                          )
+                      }
+                      if (openCategory == null) {
+                          LazyColumn(
+                              state = listState,
+                              modifier = Modifier.weight(1f).fillMaxWidth(),
+                              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp)
+                          ) {
+                              items(sections, key = { it.category }) { section ->
+                                  Row(
+                                      Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                          .background(Color(0xFF1A2A25), RoundedCornerShape(12.dp))
+                                          .clickable { onRowFocused(section.category); onOpen(section) }
+                                          .padding(horizontal = 16.dp, vertical = 12.dp),
+                                      verticalAlignment = Alignment.CenterVertically
+                                  ) {
+                                      section.icon?.let { glyph ->
+                                          androidx.compose.material3.Icon(glyph, contentDescription = null,
+                                              tint = Color(0xFF54E3AA), modifier = Modifier.size(22.dp))
+                                          Spacer(Modifier.width(12.dp))
+                                      }
+                                      androidx.compose.material3.Text(section.title, color = Color.White,
+                                          modifier = Modifier.weight(1f), fontSize = 15.sp)
+                                      androidx.compose.material3.Icon(
+                                          Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                                          tint = Color(0xFFB6C4BE)
+                                      )
+                                  }
+                              }
+                          }
+                      } else {
+                          Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
+                              CompositionLocalProvider(LocalSettingsHelp provides null) { detail(openCategory) }
+                          }
+                      }
+                  }
+                  return
+              }
+              val help""")
+          # Allow the existing live-TV channel grid to adapt to a narrow phone width.
+          p = src / "ui/screens/livetv/LiveTvScreen.kt"
+          change(p, ".background(CinemaTokens.Page).padding(top = LibraryTop)",
+                 '.background(CinemaTokens.Page).padding(top = if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") 12.dp else LibraryTop)')
+          change(p, "columns = GridCells.FixedSize(LibraryPoster.width),",
+                 'columns = if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") GridCells.Adaptive(minSize = LibraryPoster.width) else GridCells.FixedSize(LibraryPoster.width),')
+          print("Responsive mobile Settings, native search and adaptive Live TV prepared.")
+          PY
+          sha256sum -c "$RUNNER_TEMP/branch-engine-before.sha256"
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("app/src/main/res/raw/branch_fr_badges.json")
+          filters = json.loads(p.read_text())["filters"]
+          assert len(filters) == 260 and sum(x.get("isEnabled", True) for x in filters) == 220
+          print("Giant Engine unchanged; FR-Badges preset intact.")
           PY
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
