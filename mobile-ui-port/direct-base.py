@@ -514,37 +514,6 @@ internal fun LaunchAnimation(onFinished: () -> Unit) {
     }
 }
 ''',encoding='utf-8')
-    # Existing users may have selected another launcher component. Keep its class
-    # declared so an update can still open, then restore the default and disable extras.
-    p=android/'kotlin/com/nuvio/app/features/settings/AppIconPlatform.android.kt'
-    change(p,'        restoreDefaultIfNeeded(appContext)','''        val pm = appContext.packageManager
-        launcherComponents.forEach { (name, className) ->
-            val target = if (name == null) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            val component = component(appContext, className)
-            runCatching {
-                if (pm.getComponentEnabledSetting(component) != target) {
-                    pm.setComponentEnabledSetting(component, target, PackageManager.DONT_KILL_APP)
-                }
-            }
-        }
-        saveSelectedIconKey(AppIconOption.ORIGINAL.key)''')
-    s=p.read_text()
-    start=s.index('    fun currentLauncherIconResource(context: Context): Int {')
-    end=s.index('    fun currentLauncherComponent(',start)
-    s=s[:start]+'    fun currentLauncherIconResource(context: Context): Int = com.nuvio.app.R.drawable.branch_splash_logo\n\n'+s[end:]
-    p.write_text(s)
-    change(p,'        val selectedClass = launcherComponents.firstOrNull { it.first == name }?.second ?: return false','''        if (name != null) return false
-        val selectedClass = launcherComponents.firstOrNull { it.first == null }?.second ?: return false''')
-    # Never expose the old extra icon chooser in Branch Mobile.
-    p=common/'features/settings/AppearanceSettingsPage.kt'
-    s=p.read_text()
-    start=s.index('                SettingsNavigationRow(\n                    title = stringResource(Res.string.settings_appearance_app_icon),')
-    end=s.index('                SettingsNavigationRow(\n                    title = stringResource(Res.string.settings_appearance_app_language),',start)
-    s=s[:start]+s[end:]
-    p.write_text(s)
-    p=common/'features/settings/AppIconResources.kt'
-    change(p,'AppIconOption.ORIGINAL -> Res.drawable.app_icon_original','AppIconOption.ORIGINAL -> Res.drawable.branch_mobile_symbol')
     # Mobile login uses its normal email/password service. Do not touch backend or TV.
     p=common/'features/auth/AuthScreen.kt'
     s=p.read_text()
@@ -1598,6 +1567,206 @@ import androidx.compose.foundation.verticalScroll''')
     @Test fun rejectsUnsafeUrlsAndUnknownResources() {''')
 
 
+# Preserve the original seven component class names for installed app updates.
+# Internal enum names remain stable for existing theme references; public names are Branch colors.
+BRANCH_LOGOS = (
+    ('ORIGINAL', 'original', 'AppIconDefault', 'Mint Green', 'mint', 'Branch_01_Mint_Green.png'),
+    ('ARCTIC_BLUE', 'branch_electric_blue', 'AppIconArcticBlue', 'Electric Blue', 'electric_blue', 'Branch_02_Electric_Blue.png'),
+    ('GRAPHITE', 'branch_violet', 'AppIconGraphite', 'Violet', 'violet', 'Branch_03_Violet.png'),
+    ('RED', 'branch_red', 'AppIconRed', 'Red', 'red', 'Branch_04_Red.png'),
+    ('COPPER', 'branch_orange', 'AppIconCopper', 'Orange', 'orange', 'Branch_05_Orange.png'),
+    ('GOLD', 'branch_gold', 'AppIconGold', 'Gold', 'gold', 'Branch_06_Gold.png'),
+    ('CYAN', 'branch_cyan', 'AppIconCyan', 'Cyan', 'cyan', 'Branch_07_Cyan.png'),
+    ('ROSE_GOLD', 'branch_purple_pink', 'AppIconRoseGold', 'Purple Pink', 'purple_pink', 'Branch_08_Purple_Pink.png'),
+    ('EMERALD', 'branch_teal', 'AppIconEmerald', 'Teal', 'teal', 'Branch_09_Teal.png'),
+)
+
+def integrate_branch_logos(m, logo_dir):
+    import re
+    common=m/'composeApp/src/commonMain'
+    settings=common/'kotlin/com/nuvio/app/features/settings'
+    android=m/'composeApp/src/androidMain'
+    android_res=android/'res/mipmap-xxxhdpi'
+    android_res.mkdir(parents=True,exist_ok=True)
+    drawable=common/'composeResources/drawable'
+    drawable.mkdir(parents=True,exist_ok=True)
+    for enum,key,cls,label,color,file in BRANCH_LOGOS:
+        source=logo_dir/file
+        assert source.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), file
+        shutil.copyfile(source,drawable/f'branch_icon_{color}.png')
+        shutil.copyfile(source,android_res/f'branch_icon_{color}.png')
+    shutil.copyfile(logo_dir/BRANCH_LOGOS[0][-1],drawable/'branch_mobile_symbol.png')
+    shutil.copyfile(logo_dir/BRANCH_LOGOS[0][-1],android/'res/drawable-nodpi/branch_splash_logo.png')
+    # Existing enum symbols are kept so app theme and unrelated callers still compile.
+    opt=settings/'AppIconOption.kt'
+    s=opt.read_text()
+    start=s.index('    ORIGINAL('); end=s.index('    ;',start)
+    entries=[]
+    for enum,key,cls,label,color,file in BRANCH_LOGOS:
+        platform='null' if enum=='ORIGINAL' else f'"{cls}"'
+        entries.append(f'    {enum}(key = "{key}", platformName = {platform}),\n')
+    opt.write_text(s[:start]+''.join(entries)+s[end:])
+    # Every Branch icon is free and selectable. No upstream membership request in picker.
+    picker=settings/'AppIconPicker.kt'
+    s=picker.read_text()
+    start=s.index('    val access by remember {'); end=s.index('    val horizontalPadding',start)
+    s=s[:start]+'    val icons = AppIconOption.entries\n'+s[end:]
+    s=s.replace('import com.nuvio.app.features.membership.MemberAccessRepository\n','').replace('import androidx.lifecycle.compose.collectAsStateWithLifecycle\n','')
+    picker.write_text(s)
+    # All icon labels are unique and use the same keys across localizations.
+    strings=common/'composeResources/values/strings.xml'
+    s=strings.read_text()
+    labels=''.join(f'    <string name="branch_icon_{color}">{label}</string>\n' for _,_,_,label,color,_ in BRANCH_LOGOS)
+    assert s.count('</resources>')==1
+    strings.write_text(s.replace('</resources>',labels+'</resources>'))
+    resources=settings/'AppIconResources.kt'
+    resources.write_text('''package com.nuvio.app.features.settings
+
+import com.nuvio.app.core.ui.AppTheme
+import nuvio.composeapp.generated.resources.*
+import org.jetbrains.compose.resources.DrawableResource
+import org.jetbrains.compose.resources.StringResource
+
+internal val AppIconOption.labelResource: StringResource
+    get() = when (this) {
+'''+''.join(f'        AppIconOption.{enum} -> Res.string.branch_icon_{color}\n' for enum,_,_,_,color,_ in BRANCH_LOGOS)+'''    }
+
+internal val AppIconOption.previewResource: DrawableResource
+    get() = when (this) {
+'''+''.join(f'        AppIconOption.{enum} -> Res.drawable.branch_icon_{color}\n' for enum,_,_,_,color,_ in BRANCH_LOGOS)+'''    }
+
+internal val AppIconOption.wordmarkResource: DrawableResource
+    get() = previewResource
+
+internal fun AppTheme.wordmarkResource(fallback: AppIconOption): DrawableResource =
+    fallback.wordmarkResource
+''')
+    # The existing picker/confirmation and persistent repository remain in place.
+    brand=settings/'AppBrandWordmark.kt'
+    change(brand,'return Res.drawable.branch_mobile_symbol','return (icon ?: state.selected).wordmarkResource')
+    launch=common/'kotlin/com/nuvio/app/LaunchAnimation.kt'
+    change(launch,'import com.nuvio.app.features.settings.AppIconOption','''import com.nuvio.app.features.settings.AppIconOption
+import com.nuvio.app.features.settings.AppIconRepository
+import com.nuvio.app.features.settings.previewResource
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle''')
+    change(launch,'    val finish by rememberUpdatedState(onFinished)','''    val finish by rememberUpdatedState(onFinished)
+    val iconState by remember {
+        AppIconRepository.ensureLoaded()
+        AppIconRepository.state
+    }.collectAsStateWithLifecycle()''')
+    change(launch,'painterResource(Res.drawable.branch_mobile_symbol)','painterResource(iconState.selected.previewResource)')
+    # Keep one enabled launcher component; preserve choice across restarts and upgrade
+    # from legacy upstream selections to the new default, never to an unrelated color.
+    platform=android/'kotlin/com/nuvio/app/features/settings/AppIconPlatform.android.kt'
+    change(platform,'        restoreDefaultIfNeeded(appContext)','''        val selected = AppIconOption.entries.firstOrNull { it.key == loadSelectedIconKey() }
+            ?: AppIconOption.ORIGINAL
+        if (setLauncherIcon(appContext, selected.platformName)) {
+            saveSelectedIconKey(selected.key)
+        }''')
+    s=platform.read_text()
+    start=s.index('    fun currentLauncherIconResource(context: Context): Int {')
+    end=s.index('    fun currentLauncherComponent(',start)
+    s=s[:start]+'''    fun currentLauncherIconResource(context: Context): Int =
+        when (AppIconOption.fromPlatformName(currentIconName(context))) {
+'''+''.join(f'            AppIconOption.{enum} -> com.nuvio.app.R.mipmap.branch_icon_{color}\n' for enum,_,_,_,color,_ in BRANCH_LOGOS)+'''        }
+
+'''+s[end:]
+    start=s.index('    private fun restoreDefaultIfNeeded(')
+    end=s.index('    private fun component(',start)
+    s=s[:start]+'''    actual suspend fun activateIcon(name: String?): Boolean {
+        val appContext = context ?: return false
+        if (!setLauncherIcon(appContext, name)) return false
+        saveSelectedIconKey(AppIconOption.fromPlatformName(name).key)
+        return true
+    }
+
+    private fun setLauncherIcon(context: Context, name: String?): Boolean {
+        val selected = launcherComponents.firstOrNull { it.first == name }?.second ?: return false
+        val pm = context.packageManager
+        val changes = launcherComponents.sortedBy { it.second != selected }.mapNotNull { (_, className) ->
+            val component = component(context, className)
+            val target = if (className == selected) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            if (pm.getComponentEnabledSetting(component) == target) null else component to target
+        }
+        if (changes.isEmpty()) return true
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.setComponentEnabledSettings(changes.map { (component, target) ->
+                    PackageManager.ComponentEnabledSetting(component, target, PackageManager.DONT_KILL_APP)
+                })
+            } else {
+                val before = changes.associate { (component, _) -> component to pm.getComponentEnabledSetting(component) }
+                try {
+                    // Enable first, so an interrupted switch never removes the only launcher.
+                    changes.forEach { (component, target) ->
+                        pm.setComponentEnabledSetting(component, target, PackageManager.DONT_KILL_APP)
+                    }
+                } catch (failure: Exception) {
+                    before.forEach { (component, previous) ->
+                        runCatching { pm.setComponentEnabledSetting(component, previous, PackageManager.DONT_KILL_APP) }
+                    }
+                    throw failure
+                }
+            }
+        }.isSuccess
+    }
+
+'''+s[end:]
+    platform.write_text(s)
+    manifest=m/'androidApp/src/main/AndroidManifest.xml'
+    s=manifest.read_text()
+    s=s.replace('@mipmap/branch_mobile','@mipmap/branch_icon_mint') # application and all initial launcher entries
+    for enum,key,cls,label,color,file in BRANCH_LOGOS:
+        if enum in ('RED','CYAN'): continue
+        pattern=rf'(<activity\s+android:name="com\.nuvio\.app\.launcher\.{cls}"[\s\S]*?android:icon=")@mipmap/branch_icon_mint(")'
+        s,n=re.subn(pattern,rf'\g<1>@mipmap/branch_icon_{color}\g<2>',s)
+        assert n==1,cls
+    additions=''
+    for cls,color in [('AppIconRed','red'),('AppIconCyan','cyan')]:
+        additions+=f'''        <activity
+            android:name="com.nuvio.app.launcher.{cls}"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|uiMode"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/branch_icon_{color}"
+            android:label="Branch Mobile"
+            android:supportsPictureInPicture="true"
+            android:theme="@style/Theme.Nuvio.Splash.{color.title()}">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+'''
+    marker='        <service\n            android:name="com.nuvio.app.features.player.PlayerNowPlayingService"'
+    assert s.count(marker)==1
+    manifest.write_text(s.replace(marker,additions+marker))
+    activities=m/'androidApp/src/main/kotlin/com/nuvio/app/launcher/AppIconActivities.kt'
+    with activities.open('a') as f:
+        f.write('\nclass AppIconRed : MainActivity()\n\nclass AppIconCyan : MainActivity()\n')
+    theme=android/'res/values/themes.xml'
+    s=theme.read_text()
+    for cls,color in [('ArcticBlue','electric_blue'),('Emerald','teal'),('RoseGold','purple_pink'),('Copper','orange'),('Graphite','violet'),('Gold','gold')]:
+        regex=rf'(<style name="Theme\.Nuvio\.Splash\.{cls}"[^>]*>\s*<item name="windowSplashScreenAnimatedIcon">)@drawable/branch_splash_logo(</item>)'
+        s,n=re.subn(regex,rf'\g<1>@mipmap/branch_icon_{color}\g<2>',s)
+        assert n==1,cls
+    newstyles=''.join(f'    <style name="Theme.Nuvio.Splash.{color.title()}" parent="@style/Theme.Nuvio.Splash">\n        <item name="windowSplashScreenAnimatedIcon">@mipmap/branch_icon_{color}</item>\n    </style>\n' for color in ('red','cyan'))
+    theme.write_text(s.replace('</resources>',newstyles+'</resources>'))
+    # Update upstream tests that formerly asserted seven icons and theme-driven wordmarks.
+    option_test=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/settings/AppIconOptionTest.kt'
+    s=option_test.read_text().replace('app_logo_wordmark_gold','branch_icon_orange').replace('shortlistedCatalogueContainsSevenIcons','branchCatalogueContainsNineIcons').replace('assertEquals(7,','assertEquals(9,').replace('goldThemeUsesGoldWordmark','selectedLogoOverridesTheme')
+    option_test.write_text(s)
+    host_test=m/'composeApp/src/androidHostTest/kotlin/com/nuvio/app/features/settings/AppIconRepositoryTest.kt'
+    change(host_test,'fun selectedIconsRestoreWhenThePlatformReportsOriginal()', 'fun selectedIconsPersistAcrossRepositoryAndPlatformRestart()')
+    change(host_test,'            assertTrue(AppIconPlatform.activateIcon(null))\n            assertNull(AppIconPlatform.currentIconName())\n            reloadRepository()', '            reloadRepository()\n            assertEquals(icon.platformName, AppIconPlatform.currentIconName())')
+    change(host_test,'        assertTrue(AppIconPlatform.activateIcon(AppIconOption.COPPER.platformName))\n        reloadRepository()', '        assertTrue(AppIconPlatform.activateIcon(AppIconOption.COPPER.platformName))\n        AppIconPlatform.saveSelectedIconKey(AppIconOption.ORIGINAL.key)\n        reloadRepository()')
+    change(host_test,'fun invalidSavedIconFallsBackToThePlatform()', 'fun invalidLegacySavedIconMigratesToMintGreen()')
+    change(host_test,'        AppIconPlatform.saveSelectedIconKey("unknown")\n        assertTrue(AppIconPlatform.activateIcon(AppIconOption.EMERALD.platformName))\n        AppIconRepository.ensureLoaded()\n        assertEquals(AppIconOption.EMERALD, AppIconRepository.state.value.selected)\n        assertEquals(AppIconOption.EMERALD.key, AppIconPlatform.loadSelectedIconKey())','        assertTrue(AppIconPlatform.activateIcon(AppIconOption.EMERALD.platformName))\n        AppIconPlatform.saveSelectedIconKey("unknown")\n        reloadRepository()\n        assertEquals(AppIconOption.ORIGINAL, AppIconRepository.state.value.selected)\n        assertEquals(AppIconOption.ORIGINAL.key, AppIconPlatform.loadSelectedIconKey())')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -1734,7 +1903,6 @@ class BranchMobileHost(context: Context) {
     change(gradle,'versionCode = releaseAppVersionCode','versionCode = providers.gradleProperty("branch.versionCode").get().toInt()')
     change(gradle,'versionName = releaseAppVersionName','versionName = releaseAppVersionName + "-Branch.Build" + providers.gradleProperty("branch.buildNumber").get()')
     res=m/'androidApp/src/main/res/mipmap-xxxhdpi'; res.mkdir(parents=True,exist_ok=True)
-    copy(b/'app/src/main/res/mipmap-xxxhdpi/ic_launcher_cinema.png',res/'branch_mobile.png')
     manifest=m/'androidApp/src/main/AndroidManifest.xml'; s=manifest.read_text().replace('@string/app_name','Branch Mobile'); import re
     s=re.sub(r'(@mipmap/ic_launcher(?:_[a-z_]+)?)', '@mipmap/branch_mobile',s); manifest.write_text(s)
     assets=m/'androidApp/src/main/assets/branch'; assets.mkdir(parents=True,exist_ok=True)
@@ -1747,9 +1915,10 @@ class BranchMobileHost(context: Context) {
     integrate_signed_file(m)
     integrate_branding(m,b)
     integrate_mobile_cleanup(m,b)
+    integrate_branch_logos(m,Path(__file__).resolve().parent/'logos')
     integrate_extension_store(m)
     integrate_repository_store(m)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding and nine selectable logos, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
