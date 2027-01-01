@@ -2,15 +2,11 @@
 
 <img src="docs/branch-header.svg" alt="Branch — a unified media experience for Android TV and mobile" width="100%">
 
-<h3>One interface. Multiple sources. One unified engine.</h3>
-
 <p>
-  <a href="https://github.com/dhananjay3232/Branch-TV/releases"><img alt="Download APKs" src="https://img.shields.io/badge/Download-APK_releases-42dca5?style=for-the-badge"></a>
-  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978"><img alt="Verified CI run: success" src="https://img.shields.io/badge/Build-Passed-16865d?style=for-the-badge"></a>
-  <a href="https://github.com/gadgetcue/NuvioTV-Cinema/blob/c2e9d36075b2756ee08bafc6c1bf9cf9419ba129/LICENSE"><img alt="Upstream GPLv3" src="https://img.shields.io/badge/License-GPL--3.0-64748b?style=for-the-badge"></a>
+  <a href="https://github.com/dhananjay3232/Branch-TV/releases"><img alt="Download APKs" src="https://img.shields.io/badge/DOWNLOAD-APK_RELEASES-42dca5?style=for-the-badge&logo=android&logoColor=white"></a>
+  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53040956978"><img alt="Verified CI run: success" src="https://img.shields.io/badge/CI_BUILD-PASSED-177b59?style=for-the-badge&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/gadgetcue/NuvioTV-Cinema/blob/c2e9d36075b2756ee08bafc6c1bf9cf9419ba129/LICENSE"><img alt="Upstream GPLv3" src="https://img.shields.io/badge/LICENSE-GPL--3.0-805ad5?style=for-the-badge"></a>
 </p>
-
-**Android TV · Android Mobile · ARM32 & ARM64 · Cinema UI**
 
 [Downloads](#download-branch) · [Experience](#the-branch-experience) · [Engine](#how-the-giant-engine-works) · [Compatibility](#source-compatibility) · [Build](#build-and-verification) · [Credits](#credits--license)
 
@@ -19,6 +15,14 @@
 ---
 
 ## Download Branch
+
+<div align="center">
+
+<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_TV-32--BIT-23b887?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM32 — open release downloads"></a>
+<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_TV-64--BIT-7153cf?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="TV ARM64 — open release downloads"></a>
+<a href="https://github.com/dhananjay3232/Branch-TV/releases"><img src="https://img.shields.io/badge/ANDROID_MOBILE-64--BIT-197ac9?style=for-the-badge&amp;logo=android&amp;logoColor=white" alt="Mobile ARM64 — open release downloads"></a>
+
+</div>
 
 Choose the APK that matches your device's operating system ABI. A 64-bit processor does not necessarily mean a TV runs a 64-bit Android OS.
 
@@ -56,6 +60,11 @@ Classic and Grid layouts are mapped to Cinema by the source overlay. The separat
 
 The **Branch Parent Engine** coordinates provider execution. Each source is routed to the appropriate available adapter and runtime instead of running every engine at startup.
 
+<p align="center"><img src="docs/branch-engine.svg" alt="Color-coded Giant Engine component map: parent engine, trust and routing, script interpreters, host and native kernels, network sources, media and compatibility" width="100%"></p>
+
+<details>
+<summary><strong>Detailed provider execution flow</strong></summary>
+
 ```mermaid
 flowchart TD
     A["Branch Cinema UI<br/>TV · Mobile"] --> B["Source Manager<br/>Links · repositories · signed packages"]
@@ -76,6 +85,8 @@ flowchart TD
     class C,D,E core
     class F,G,H,I,J,K layer
 ```
+
+</details>
 
 1. **Import** — select the source type, enter an approved link or import a supported package.
 2. **Validate** — inspect the format, requested operations and network origins; review trust and permissions for signed packages.
@@ -196,6 +207,17 @@ flowchart LR
 The earlier [Universal APK workflow](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal.yml) remains available as a separate workflow. This documentation update does not modify those workflows.
 
 </details>
+
+### Release versioning and in-place upgrades
+
+For all subsequent APK releases, use an increasing Android `versionCode` (build number), keeping the same application ID and a stable, authorized signing certificate for the same app. Verify the highest previously released `versionCode` for that package before assigning the next number; do not rely on a GitHub run number alone. Advance the human-readable `versionName` when publishing a new version.
+
+- Preserve the TV package identity across TV releases and the Mobile package identity across Mobile releases.
+- TV 32-bit and TV 64-bit variants share the TV package; retain consistent versioning across the two artifacts and select the correct ABI for the device.
+- Confirm the generated APK package ID, signer and version code before publishing; test installation as an update without uninstalling on a representative device.
+- A higher version code alone does not override signing-key mismatches. Existing test-signed installs may require a migration if the original signing key is unavailable.
+
+This is the release policy for future builds; CI enforcement, persistent signing configuration and upgrade testing must be verified or implemented during the next build task. This documentation change does not trigger or create an APK.
 
 ### Verification status
 
