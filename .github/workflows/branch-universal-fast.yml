@@ -172,6 +172,14 @@ jobs:
 
           # Add help references in existing About/Settings section; do not imply execution compatibility.
           about = src / "ui/screens/settings/AboutScreen.kt"
+          build_number = os.environ["GITHUB_RUN_NUMBER"]
+          assert build_number.isdigit() and 0 < int(build_number) <= 2147483647
+          change(g, "        buildConfigField(\"String\", \"BRANCH_TARGET\", \"\\\"$branchTarget\\\"\")",
+                 "        buildConfigField(\"String\", \"BRANCH_TARGET\", \"\\\"$branchTarget\\\"\")\n        buildConfigField(\"int\", \"BRANCH_BUILD_NUMBER\", \"" + build_number + '")')
+          change(about, 'stringResource(R.string.about_version, BuildConfig.VERSION_NAME),',
+                 'stringResource(R.string.about_version, BuildConfig.VERSION_NAME.substringBefore("-branch.Build")),')
+          change(about, "                            Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))\n\n                            if (AppFeaturePolicy.inAppUpdatesEnabled) {",
+                 "                            Text(\n                                text = \"Build #${BuildConfig.BRANCH_BUILD_NUMBER}  ·  Version code ${BuildConfig.VERSION_CODE}\",\n                                style = MaterialTheme.typography.labelSmall,\n                                color = NuvioTheme.colors.TextSecondary,\n                                textAlign = TextAlign.Center\n                            )\n\n                            Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))\n\n                            if (AppFeaturePolicy.inAppUpdatesEnabled) {")
           change(about,'var firstRowFocused by remember { mutableStateOf(false) }',
                  'var firstRowFocused by remember { mutableStateOf(false) }\n    var sourceHelpExpanded by remember { mutableStateOf(false) }')
           change(about,'''                            SettingsActionRow(
