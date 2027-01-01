@@ -1,10 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="280" viewBox="0 0 1080 280" role="img" aria-labelledby="title desc">
-<title id="title">Branch — Android TV and mobile</title><desc id="desc">Branch mint-green media brand, Cinema interface, three Android builds and unified provider engine.</desc>
-<defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#152824"/><stop offset="1" stop-color="#091411"/></linearGradient><radialGradient id="glow"><stop stop-color="#40e3aa" stop-opacity=".17"/><stop offset="1" stop-color="#40e3aa" stop-opacity="0"/></radialGradient></defs>
-<rect width="1080" height="280" rx="22" fill="url(#bg)"/><ellipse cx="925" cy="30" rx="320" ry="230" fill="url(#glow)"/><rect x="1" y="1" width="1078" height="278" rx="21" fill="none" stroke="#31554b"/>
-<g transform="translate(64 58)" fill="none" stroke="#4ae4b0" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"><path d="M12 6V86 M12 44L47 9H83 M12 44L47 79H83"/></g><path d="M110 86l36 16-36 16z" fill="#f0fff7"/>
-<text x="175" y="134" font-family="Arial,Helvetica,sans-serif" font-size="75" font-weight="700" fill="#f3fff9" letter-spacing="-2">Branch</text>
-<text x="65" y="185" font-family="Arial,Helvetica,sans-serif" font-size="24" fill="#b7cec6">One media experience. A unified provider engine.</text>
-<text x="65" y="232" font-family="Arial,Helvetica,sans-serif" font-size="17" font-weight="600" fill="#76eabe">Android TV  ·  Android Mobile  ·  Cinema interface</text>
-<g transform="translate(770 64)" fill="none" stroke="#659d8b" stroke-width="1.5"><rect x="0" y="0" width="232" height="135" rx="10" fill="#10221e"/><path d="M93 151h46M116 135v16"/><rect x="15" y="15" width="202" height="85" rx="5" fill="#1e3831"/><path d="M31 70h71M31 78h50" stroke="#bbd6cc"/><rect x="31" y="85" width="34" height="8" rx="4" fill="#48e2ad" stroke="none"/><rect x="15" y="108" width="52" height="16" rx="3"/><rect x="73" y="108" width="52" height="16" rx="3"/><rect x="131" y="108" width="52" height="16" rx="3"/><rect x="193" y="73" width="55" height="105" rx="8" fill="#0a1815"/><rect x="199" y="86" width="43" height="72" rx="4" fill="#1e3831"/><path d="M208 166h24" stroke="#48e2ad" stroke-linecap="round"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="422" viewBox="0 0 1080 422" role="img" aria-labelledby="title desc">
+<title id="title">Branch — one interface, one unified engine</title><desc id="desc">Cinematic black, mint and electric violet Branch artwork, with a visual representation of the Giant Engine and three APK builds.</desc>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0a0e17"/><stop offset=".58" stop-color="#11182a"/><stop offset="1" stop-color="#070d16"/></linearGradient>
+<radialGradient id="mint"><stop stop-color="#20f6b0" stop-opacity=".32"/><stop offset="1" stop-color="#20f6b0" stop-opacity="0"/></radialGradient>
+<radialGradient id="violet"><stop stop-color="#9b65ff" stop-opacity=".36"/><stop offset="1" stop-color="#9b65ff" stop-opacity="0"/></radialGradient>
+<linearGradient id="edge" x2="1" y2="1"><stop stop-color="#4cebc0"/><stop offset=".5" stop-color="#526c93"/><stop offset="1" stop-color="#9661fa"/></linearGradient>
+<linearGradient id="ink"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#b4bfcf"/></linearGradient>
+<linearGradient id="core" x2="1" y2="1"><stop stop-color="#1d543f"/><stop offset=".55" stop-color="#19243d"/><stop offset="1" stop-color="#392160"/></linearGradient>
+<pattern id="grid" width="38" height="38" patternUnits="userSpaceOnUse"><path d="M38 0H0V38" fill="none" stroke="#819abb" stroke-opacity=".09"/></pattern>
+<clipPath id="clip"><rect width="1080" height="422" rx="24"/></clipPath>
+</defs>
+<g clip-path="url(#clip)">
+<rect width="1080" height="422" fill="url(#bg)"/><rect width="1080" height="422" fill="url(#grid)"/><ellipse cx="865" cy="40" rx="380" ry="300" fill="url(#violet)"/><ellipse cx="738" cy="330" rx="400" ry="240" fill="url(#mint)"/><path d="M630 0L1080 0V422H705L990 100z" fill="#1c2948" opacity=".35"/>
+<g fill="none"><ellipse cx="815" cy="170" rx="219" ry="117" transform="rotate(-24 815 170)" stroke="#6deac5" stroke-opacity=".35"/><ellipse cx="815" cy="170" rx="224" ry="111" transform="rotate(24 815 170)" stroke="#ad8bff" stroke-opacity=".4"/><circle cx="815" cy="170" r="143" stroke="#6ab8be" stroke-opacity=".28" stroke-dasharray="3 9"/><circle cx="815" cy="170" r="119" stroke="#6cecc4" stroke-opacity=".6" stroke-dasharray="58 12 16 12 94 17" stroke-width="2"/><circle cx="815" cy="170" r="97" stroke="#6572e8" stroke-opacity=".43"/></g>
+<g stroke-width="2"><circle cx="663" cy="95" r="5" fill="#58f9c6" stroke="#beffe9"/><circle cx="981" cy="247" r="5" fill="#af83ff" stroke="#eadbff"/><circle cx="929" cy="49" r="4" fill="#b4edff" stroke="#b4edff"/><circle cx="673" cy="257" r="4" fill="#62eacc" stroke="#62eacc"/></g>
+<g transform="translate(815 170)"><path d="M0-82L71-41V41L0 82-71 41V-41Z" fill="url(#core)" stroke="#69e6ce" stroke-width="2"/><path d="M0-68L59-34V34L0 68-59 34V-34Z" fill="none" stroke="#7f99e9" stroke-opacity=".65"/><g transform="translate(-34 -38)" stroke="#4ae4b0" stroke-width="11" fill="none" stroke-linejoin="round" stroke-linecap="round"><path d="M0 0V76 M0 38L31 4H66 M0 38L31 72H66"/></g><path d="M-1-19L31 0-1 19Z" fill="#f3fff9"/></g>
+<g font-family="Arial,Helvetica,sans-serif">
+<text x="815" y="302" text-anchor="middle" fill="#e3f7f2" font-size="18" font-weight="bold" letter-spacing="3">GIANT ENGINE</text>
+<text x="815" y="325" text-anchor="middle" fill="#9fb2c8" font-size="13">Unified provider routing</text>
+<g transform="translate(51 47)"><rect width="188" height="30" rx="15" fill="#15392e" stroke="#3a9b80"/><circle cx="17" cy="15" r="4" fill="#54efb9"/><text x="30" y="20" font-size="12" font-weight="bold" fill="#a4ffe0" letter-spacing="1.2">ANDROID TV + MOBILE</text></g>
+<text x="47" y="161" fill="url(#ink)" font-weight="bold" font-size="97" letter-spacing="-4">Branch<tspan fill="#4cebb5">.</tspan></text>
+<text x="52" y="211" fill="#eeeeff" font-size="28" font-weight="bold">Your media. Your sources.</text>
+<text x="52" y="244" fill="#a8c1d0" font-size="21">One cinematic experience across devices.</text>
+<path d="M52 269H548" stroke="#344157"/>
+<text x="52" y="298" fill="#80f4cb" font-size="15" font-weight="bold" letter-spacing="1.2">CINEMA UI</text><circle cx="158" cy="293" r="2.5" fill="#64748b"/><text x="173" y="298" fill="#c8bbff" font-size="15" font-weight="bold" letter-spacing="1">ARM32 / ARM64</text><circle cx="318" cy="293" r="2.5" fill="#64748b"/><text x="334" y="298" fill="#c9eefd" font-size="15" font-weight="bold" letter-spacing="1">TEST RELEASES</text>
+<g transform="translate(51 348)">
+<rect width="978" height="55" rx="11" fill="#0a101d" fill-opacity=".85" stroke="#465976"/>
+<path d="M326 8V47M652 8V47" stroke="#34465b"/>
+<text x="20" y="35" font-size="27" font-weight="bold" fill="#56efbd">03</text><text x="76" y="33" font-size="15" fill="#dfe9f2">Dedicated APK builds</text>
+<text x="347" y="35" font-size="27" font-weight="bold" fill="#c19dff">16</text><text x="403" y="33" font-size="15" fill="#dfe9f2">Registered components</text>
+<text x="673" y="35" font-size="27" font-weight="bold" fill="#83dbff">23</text><text x="729" y="33" font-size="15" fill="#dfe9f2">Declared route formats</text>
+</g>
+</g></g><rect x="1" y="1" width="1078" height="420" rx="24" fill="none" stroke="url(#edge)" stroke-width="2"/>
 </svg>
