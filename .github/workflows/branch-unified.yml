@@ -1,4 +1,4 @@
-name: Branch Unified Build
+name: Branch Mobile & TV Build
 on:
   workflow_dispatch:
     inputs:
