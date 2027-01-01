@@ -456,6 +456,742 @@ import nuvio.composeapp.generated.resources.branch_mobile_symbol''')
     change(brand,'return icon?.wordmarkResource ?: MaterialTheme.appTheme.wordmarkResource(state.selected)','return Res.drawable.branch_mobile_symbol')
 
 
+def integrate_mobile_cleanup(m, b):
+    """Keep the original app, account service and launcher component identities."""
+    import re
+    root=m/'composeApp/src/commonMain'
+    common=root/'kotlin/com/nuvio/app'
+    android=m/'composeApp/src/androidMain'
+    logo=b/'app/src/main/res/mipmap-xxxhdpi/ic_launcher_cinema.png'
+    # Android 12+ starting window and pre-12 compatibility splash use this resource.
+    dst=android/'res/drawable-nodpi/branch_splash_logo.png'
+    shutil.copyfile(logo,dst)
+    theme=android/'res/values/themes.xml'
+    s=theme.read_text()
+    s,n=re.subn(r'@drawable/ic_splash_logo(?:_[a-z_]+)?', '@drawable/branch_splash_logo',s)
+    assert n==7,n
+    theme.write_text(s)
+    # The old Lottie file embeds the upstream wordmark. Do not load it at startup.
+    # Retain both composition locals used by the existing app's startup coordinator.
+    (common/'LaunchAnimation.kt').write_text('''package com.nuvio.app
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.nuvio.app.features.settings.AppIconOption
+import kotlinx.coroutines.delay
+import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.branch_mobile_symbol
+import org.jetbrains.compose.resources.painterResource
+
+internal val LocalLaunchAnimationLoading = staticCompositionLocalOf<((Boolean) -> Unit)?> { null }
+internal val LocalLaunchIcon = staticCompositionLocalOf { AppIconOption.ORIGINAL }
+
+@Composable
+internal fun LaunchAnimation(onFinished: () -> Unit) {
+    val finish by rememberUpdatedState(onFinished)
+    LaunchedEffect(Unit) {
+        delay(500)
+        finish()
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Image(painterResource(Res.drawable.branch_mobile_symbol), "Branch",
+            modifier = Modifier.size(144.dp))
+        Text("BRANCH", style = MaterialTheme.typography.headlineMedium)
+        Text("Powered by Branch Giant Engine", style = MaterialTheme.typography.bodySmall)
+    }
+}
+''',encoding='utf-8')
+    # Existing users may have selected another launcher component. Keep its class
+    # declared so an update can still open, then restore the default and disable extras.
+    p=android/'kotlin/com/nuvio/app/features/settings/AppIconPlatform.android.kt'
+    change(p,'        restoreDefaultIfNeeded(appContext)','''        val pm = appContext.packageManager
+        launcherComponents.forEach { (name, className) ->
+            val target = if (name == null) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            val component = component(appContext, className)
+            runCatching {
+                if (pm.getComponentEnabledSetting(component) != target) {
+                    pm.setComponentEnabledSetting(component, target, PackageManager.DONT_KILL_APP)
+                }
+            }
+        }
+        saveSelectedIconKey(AppIconOption.ORIGINAL.key)''')
+    s=p.read_text()
+    start=s.index('    fun currentLauncherIconResource(context: Context): Int {')
+    end=s.index('    fun currentLauncherComponent(',start)
+    s=s[:start]+'    fun currentLauncherIconResource(context: Context): Int = com.nuvio.app.R.drawable.branch_splash_logo\n\n'+s[end:]
+    p.write_text(s)
+    change(p,'        val selectedClass = launcherComponents.firstOrNull { it.first == name }?.second ?: return false','''        if (name != null) return false
+        val selectedClass = launcherComponents.firstOrNull { it.first == null }?.second ?: return false''')
+    # Never expose the old extra icon chooser in Branch Mobile.
+    p=common/'features/settings/AppearanceSettingsPage.kt'
+    s=p.read_text()
+    start=s.index('                SettingsNavigationRow(\n                    title = stringResource(Res.string.settings_appearance_app_icon),')
+    end=s.index('                SettingsNavigationRow(\n                    title = stringResource(Res.string.settings_appearance_app_language),',start)
+    s=s[:start]+s[end:]
+    p.write_text(s)
+    p=common/'features/settings/AppIconResources.kt'
+    change(p,'AppIconOption.ORIGINAL -> Res.drawable.app_icon_original','AppIconOption.ORIGINAL -> Res.drawable.branch_mobile_symbol')
+    # Mobile login uses its normal email/password service. Do not touch backend or TV.
+    p=common/'features/auth/AuthScreen.kt'
+    s=p.read_text()
+    assert s.count('deviceLinkEnabled = serverConnectionState.activeServer.capabilities.tvLogin,')==2
+    s=s.replace('deviceLinkEnabled = serverConnectionState.activeServer.capabilities.tvLogin,','deviceLinkEnabled = false,')
+    s=s.replace('if (email.isBlank() || password.length < 6 || isLoading) return','if (email.isBlank() || password.isEmpty() || (isSignUp && password.length < 6) || isLoading) return',1)
+    old="""            if (isSignUp) AuthRepository.signUpWithEmail(email, password)
+            else AuthRepository.signInWithEmail(email, password)
+            isLoading = false"""
+    new="""            try {
+                if (isSignUp) AuthRepository.signUpWithEmail(email.trim(), password)
+                else AuthRepository.signInWithEmail(email.trim(), password)
+            } finally {
+                isLoading = false
+            }"""
+    assert s.count(old)==1
+    s=s.replace(old,new)
+    s=s.replace('var password by rememberSaveable { mutableStateOf("") }','var password by remember { mutableStateOf("") }',1)
+    p.write_text(s)
+    # Preserve resource keys and translations. Only selected product-facing strings
+    # are rebranded; third-party service identity, legal notices and URLs stay intact.
+    for f in (root/'composeResources').glob('values*/strings.xml'):
+        s=f.read_text(encoding='utf-8')
+        s=re.sub(r'(<string name="compose_about_made_with">)[^<]*(</string>)',r'\g<1>Made by Dhananjay · Branch Giant Engine\g<2>',s)
+        def brand(match):
+            key, content=match.group(1),match.group(2)
+            if key.startswith(('settings_licenses_', 'community_', 'server_', 'compose_auth_link_', 'settings_tracking_nuvio_', 'trakt_library_source_nuvio', 'trakt_watch_progress_source_nuvio')):
+                return match.group(0)
+            if 'Nuvio Sync' in content or 'Nuvio Library' in content or 'Nuvio web' in content:
+                return match.group(0)
+            return match.group(0).replace('Nuvio','Branch') if 'Nuvio' in content and 'http' not in content else match.group(0)
+        s=re.sub(r'<string name="([^"]+)">([^<]*)</string>',brand,s)
+        f.write_text(s,encoding='utf-8')
+    # The private project cannot rely on unauthenticated upstream release history.
+    # A local current-build changelog is available even offline.
+    p=common/'features/whatsnew/WhatsNewRepository.kt'
+    s=p.read_text()
+    start=s.index('        return try {',s.index('    suspend fun load('))
+    end=s.index('\n    private suspend fun loadInternal(',start)
+    s=s[:start]+'''        val current = WhatsNewRelease(
+            version = currentVersion,
+            title = "Branch Mobile",
+            notes = listOf(
+                WhatsNewNote(WhatsNewNoteCategory.FIXES, "Branch startup branding and mobile email login layout", null),
+                WhatsNewNote(WhatsNewNoteCategory.FIXES, "Single Branch launcher icon and local build information", null),
+                WhatsNewNote(WhatsNewNoteCategory.FEATURES, "Extension Store and source management", null),
+            ),
+            publishedAt = null,
+            releaseUrl = null,
+        )
+        return Result.success(WhatsNewContent(
+            snapshot = WhatsNewSnapshot(listOf(current), currentVersion, emptyList(), false),
+            fromCache = false, isStale = false, fetchedAtMillis = Clock.System.now().toEpochMilliseconds(),
+        ))
+    }
+'''+s[end:]
+    p.write_text(s)
+    # Never advertise/download another app's APK. The source repo is private, so
+    # manual authenticated Releases access is still needed until a signed release exists.
+    p=common/'features/updater/AppUpdaterRepository.kt'
+    change(p,'internal const val GITHUB_OWNER = "luqmanfadlli"','internal const val GITHUB_OWNER = "dhananjay3232"')
+    change(p,'internal const val GITHUB_REPO = "NuvioMobile-Enhanced"','internal const val GITHUB_REPO = "Branch-TV"')
+    change(p,'        val apkAssets = assets.filter { asset ->','''        val apkAssets = assets.filter { asset ->
+            val name = asset.name.lowercase()
+            if (!name.contains("branch") || !name.contains("mobile") || name.contains("unreleased") || name.contains("debug")) return@filter false''')
+    p=common/'features/settings/SupportersContributorsPage.kt'
+    change(p,'''    item {
+        SupportersContributorsBody(isTablet = isTablet)
+    }''','''    item {
+        NuvioSurfaceCard {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Branch Mobile", style = MaterialTheme.typography.titleMedium)
+                Text("Made by Dhananjay")
+                Text("Development assistance: ChatGPT")
+                Text("Branch Giant Engine")
+            }
+        }
+    }
+    item {
+        Text("Original project community and membership", style = MaterialTheme.typography.titleMedium)
+        SupportersContributorsBody(isTablet = isTablet)
+    }''')
+    p=common/'features/settings/SettingsSearch.kt'
+    s=p.read_text()
+    import re
+    s,n=re.subn(r'    addRow\(\n        page = SettingsPage\.Appearance,\n        key = "app-icon",[\s\S]*?\n    \)\n','',s)
+    assert n<=1
+    p.write_text(s)
+
+
+STORE_SOURCE = r'''package com.nuvio.app.features.addons
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nuvio.app.core.build.AppFeaturePolicy
+import com.nuvio.app.core.ui.NuvioInputField
+import com.nuvio.app.core.ui.NuvioSurfaceCard
+import com.nuvio.app.features.plugins.AddPluginRepositoryResult
+import com.nuvio.app.features.plugins.PluginRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.*
+
+internal data class BranchStoreEntry(
+    val title: String, val url: String, val ecosystem: String,
+    val categories: List<String>, val description: String = "",
+    val version: String = "", val format: String = "",
+    val configure: Boolean = false,
+)
+
+private val bundledSources = listOf(BranchStoreEntry(
+    title = "Cinemeta", url = "https://v3-cinemeta.strem.io/manifest.json",
+    ecosystem = "Stremio", categories = listOf("Catalogs", "Metadata"),
+    description = "Official catalog and metadata manifest",
+))
+
+// A public directory entry is data, not trusted executable code. We never run
+// a downloaded provider during discovery and never auto-install a listing.
+internal object BranchSourceDiscovery {
+    private const val DIRECTORY = "https://api.strem.io/addonscollection.json"
+    private fun obj(v: JsonElement?) = v as? JsonObject
+    private fun arr(v: JsonElement?) = v as? JsonArray ?: JsonArray(emptyList())
+    private fun str(v: JsonElement?) = (v as? JsonPrimitive)?.contentOrNull.orEmpty()
+    internal fun httpsManifest(s: String): Boolean {
+        if (!s.startsWith("https://") || s.length > 2048 || s.any { it.isWhitespace() } ||
+            s.contains('\\') || s.contains('@') || s.contains('#')) return false
+        val host = s.substringAfter("https://").substringBefore('/').substringBefore('?')
+        if (!host.matches(Regex("[A-Za-z0-9.-]+")) || !host.contains('.') ||
+            host.firstOrNull()?.isDigit() != false || host.endsWith(".local") ||
+            host.endsWith(".localhost") || host.endsWith(".internal")) return false
+        return s.substringBefore('?').endsWith("/manifest.json")
+    }
+
+    internal fun parseDirectory(payload: String): List<BranchStoreEntry> {
+        require(payload.length <= 4_000_000) { "Directory response is too large" }
+        val entries = Json.parseToJsonElement(payload) as? JsonArray ?: error("Invalid extension directory")
+        return entries.take(2500).mapNotNull { node ->
+            val row = obj(node) ?: return@mapNotNull null
+            val manifest = obj(row["manifest"]) ?: return@mapNotNull null
+            val url = str(row["transportUrl"])
+            if (!httpsManifest(url)) return@mapNotNull null
+            val name = str(manifest["name"]).take(120).trim()
+            if (name.isEmpty()) return@mapNotNull null
+            val hints = obj(manifest["behaviorHints"])
+            if (str(hints?.get("adult")) == "true") return@mapNotNull null
+            val resources = arr(manifest["resources"]).map { v ->
+                if (v is JsonObject) str(v["name"]) else str(v)
+            }.toSet()
+            val categories = buildList {
+                if ("catalog" in resources) add("Catalogs")
+                if ("meta" in resources) add("Metadata")
+                if ("subtitles" in resources) add("Subtitles")
+                if ("stream" in resources) add("Streaming Sources")
+                if ("player" in resources || "library" in resources) add("Add-ons")
+            }
+            if (categories.isEmpty()) return@mapNotNull null
+            BranchStoreEntry(name, url, "Stremio", categories,
+                str(manifest["description"]).take(500), str(manifest["version"]).take(80),
+                configure = str(hints?.get("configurationRequired")) == "true")
+        }.distinctBy { it.url }.sortedBy { it.title.lowercase() }
+    }
+
+    suspend fun discover(): List<BranchStoreEntry> {
+        val response = httpRequestRaw("GET", DIRECTORY,
+            mapOf("Accept" to "application/json", "Cache-Control" to "no-cache"), "",
+            followRedirects = false, maxResponseBodyBytes = 4_000_000)
+        require(response.status in 200..299) { "Directory request failed" }
+        return parseDirectory(response.body)
+    }
+
+    // Only known manifest locations in repositories the user searches. No
+    // repository executable is run and no access token is accepted.
+    suspend fun githubSearch(query: String): List<BranchStoreEntry> {
+        val clean = query.trim()
+        require(clean.length in 2..80 && clean.matches(Regex("[A-Za-z0-9 ._-]+"))) {
+            "Use letters, numbers, spaces, dots, underscores or hyphens"
+        }
+        val search = clean.replace(" ", "+")
+        val text = httpRequestRaw("GET",
+            "https://api.github.com/search/repositories?q=$search&per_page=10",
+            mapOf("Accept" to "application/vnd.github+json", "User-Agent" to "Branch-Mobile"), "")
+        require(text.status in 200..299) { "GitHub search unavailable (${text.status})" }
+        val items = arr(obj(Json.parseToJsonElement(text.body))?.get("items"))
+        val results = mutableListOf<BranchStoreEntry>()
+        for (item in items.take(10)) {
+            val repo = obj(item) ?: continue
+            val fullName = str(repo["full_name"])
+            val branch = str(repo["default_branch"])
+            if (!fullName.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) ||
+                !branch.matches(Regex("[A-Za-z0-9_.-]+"))) continue
+            val url = "https://raw.githubusercontent.com/$fullName/$branch/manifest.json"
+            try {
+                val data = fetchAddonResponseText(url)
+                if (data.length > 500_000) continue
+                val manifest = obj(Json.parseToJsonElement(data)) ?: continue
+                val title = str(manifest["name"]).take(100).ifBlank { fullName }
+                if (arr(manifest["scrapers"]).isNotEmpty()) {
+                    results.add(BranchStoreEntry(title, url, "Nuvio", listOf("Plugins", "Repositories"),
+                        fullName, str(manifest["version"]).take(80), "nuvio-repository"))
+                } else if (arr(manifest["resources"]).isNotEmpty()) {
+                    val wrapper = buildJsonArray {
+                        add(buildJsonObject { put("transportUrl",url); put("manifest",manifest) })
+                    }
+                    results.addAll(parseDirectory(wrapper.toString()))
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Missing or invalid root manifest is not a store entry. */ }
+        }
+        return results.distinctBy { it.url }
+    }
+}
+
+internal fun LazyListScope.branchExtensionStoreContent() {
+    item(key = "branch-extension-store") { BranchExtensionStore() }
+}
+
+internal fun LazyListScope.branchComingSoonContent() {
+    item(key = "branch-store-coming-soon") {
+        NuvioSurfaceCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Branch Store", style = MaterialTheme.typography.titleLarge)
+                Text("Coming Soon", style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BranchExtensionStore() {
+    val addons by AddonRepository.uiState.collectAsStateWithLifecycle()
+    val plugins by PluginRepository.uiState.collectAsStateWithLifecycle()
+    val tracking by AddonRepository.pendingTrackingConsent.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val formats = branchSourceFormats()
+    val groups = listOf("All", "Stremio", "Nuvio", "CloudStream", "Flixclusive", "Vega", "Miru",
+        "Seanime", "Sora", "Luna", "Mangayomi JS", "Mangayomi Dart", "Syncler Express", "Syncler Kosmos", "MovieBox", "Branch")
+    var tab by rememberSaveable { mutableStateOf("Store") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var group by rememberSaveable { mutableStateOf("All") }
+    var category by rememberSaveable { mutableStateOf("All") }
+    var pageSize by rememberSaveable { mutableStateOf(24) }
+    var remote by remember { mutableStateOf(emptyList<BranchStoreEntry>()) }
+    var github by remember { mutableStateOf(emptyList<BranchStoreEntry>()) }
+    var message by remember { mutableStateOf("") }
+    var discoveryBusy by remember { mutableStateOf(false) }
+    var installBusy by remember { mutableStateOf(false) }
+    var review by remember { mutableStateOf<BranchStoreEntry?>(null) }
+    var remove by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var importFormat by rememberSaveable { mutableStateOf("") }
+    var importUrl by rememberSaveable { mutableStateOf("") }
+    var repositoryInput by rememberSaveable { mutableStateOf("") }
+    var pluginImport by rememberSaveable { mutableStateOf(false) }
+
+    fun install(entry: BranchStoreEntry) {
+        if (installBusy) return
+        if (entry.configure) {
+            message = "This source requires configuration. Configure it with its publisher, then import its manifest URL."
+            tab = "Import Source"; importUrl = entry.url; importFormat = ""; pluginImport = false
+            return
+        }
+        installBusy = true; message = "Validating and installing…"
+        scope.launch {
+            try {
+                if (entry.format == "nuvio-repository") {
+                    message = when (val result = PluginRepository.addRepository(entry.url)) {
+                        is AddPluginRepositoryResult.Success -> "Installed: ${result.repository.name}"
+                        is AddPluginRepositoryResult.Error -> result.message
+                    }
+                } else {
+                    val result = if (entry.format.isEmpty()) AddonRepository.addAddon(entry.url)
+                        else installBranchSource(entry.format, entry.url)
+                    message = when (result) {
+                        is AddAddonResult.Success -> "Installed: ${result.manifest.name}"
+                        is AddAddonResult.Error -> result.message
+                        is AddAddonResult.TrackingConsentRequired -> {
+                            AddonRepository.requestTrackingConsent(result.manifest)
+                            "Review tracking permission before installing"
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "Installation failed. Check the source and connection." }
+            finally { installBusy = false }
+        }
+    }
+    fun discover() {
+        if (discoveryBusy) return
+        discoveryBusy = true
+        scope.launch {
+            try { remote = BranchSourceDiscovery.discover(); message = "Discovered ${remote.size} directory entries" }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "Directory unavailable. Existing sources remain available." }
+            finally { discoveryBusy = false }
+        }
+    }
+    LaunchedEffect(Unit) { discover() }
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf("Store", "Installed", "Update", "Import Source").forEach { name ->
+                FilterChip(selected = tab == name, onClick = { tab = name }, label = { Text(name) })
+            }
+        }
+        if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodyMedium)
+        when (tab) {
+            "Store" -> {
+                NuvioInputField(value = query, onValueChange = { query = it; pageSize = 24 }, placeholder = "Search extensions, repositories")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(enabled = !discoveryBusy, onClick = { discover() }) { Text(if (discoveryBusy) "Searching…" else "Refresh sources") }
+                    OutlinedButton(enabled = !discoveryBusy && query.isNotBlank(), onClick = {
+                        discoveryBusy = true
+                        scope.launch {
+                            try { github = BranchSourceDiscovery.githubSearch(query); group = "All"; category = "All"
+                                // Results are matched by the GitHub search, not by the local title.
+                                query = ""; message = "Found ${github.size} matching GitHub manifests"
+                            }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { message = "GitHub search failed or query is invalid" }
+                            finally { discoveryBusy = false }
+                        }
+                    }) { Text("Search GitHub") }
+                }
+                Text("Applications", style = MaterialTheme.typography.titleMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    groups.forEach { name ->
+                        FilterChip(selected = group == name, onClick = { group = name; pageSize = 24 }, label = {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(Icons.Rounded.Extension, contentDescription = null)
+                                Text(name)
+                            }
+                        })
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("All","Add-ons","Extensions","Plugins","Providers","Repositories","Catalogs","Metadata","Subtitles","Streaming Sources").forEach { name ->
+                        FilterChip(selected = category == name, onClick = { category = name; pageSize = 24 }, label = { Text(name) })
+                    }
+                }
+                val sources = (bundledSources + github + remote).distinctBy { it.url }
+                    .filter { group == "All" || it.ecosystem == group }
+                    .filter { category == "All" || category in it.categories }
+                    .filter { query.isBlank() || "${it.title} ${it.description} ${it.ecosystem}".contains(query,true) }
+                sources.take(pageSize).forEach { entry ->
+                    val installed = addons.addons.any { it.manifestUrl.trimEnd('/') == entry.url.trimEnd('/') } ||
+                        plugins.repositories.any { it.manifestUrl.trimEnd('/') == entry.url.trimEnd('/') }
+                    NuvioSurfaceCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(entry.title, style = MaterialTheme.typography.titleMedium)
+                            Text("${entry.ecosystem} · ${entry.categories.joinToString(" / ")}${if (entry.version.isBlank()) "" else " · v${entry.version}"}")
+                            Text("Mobile format detected · Mobile test required · TV not tested")
+                            if (entry.description.isNotBlank()) Text(entry.description, maxLines = 3)
+                            Button(enabled = !installBusy && !installed, onClick = {
+                                if (entry.format == "nuvio-repository") review = entry else install(entry)
+                            }) { Text(if (installed) "Installed" else if (entry.configure) "Configure / Import" else "Install") }
+                        }
+                    }
+                }
+                if (sources.size > pageSize) TextButton(onClick = { pageSize += 24 }) { Text("Show more") }
+                val native = formats.filter { (key,label) ->
+                    (group == "All" || group == "Branch" || group.split(' ').all { part -> "$key $label".contains(part,true) }) &&
+                        (query.isBlank() || "$key $label".contains(query,true))
+                }
+                if (native.isNotEmpty() && category in listOf("All","Extensions","Providers")) {
+                    Text("Branch Engine source formats", style = MaterialTheme.typography.titleMedium)
+                    native.forEach { (format,label) ->
+                        NuvioSurfaceCard {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(label, modifier = Modifier.weight(1f))
+                                OutlinedButton(onClick = { importFormat = format; importUrl = ""; pluginImport = false; tab = "Import Source" }) { Text("Import") }
+                            }
+                        }
+                    }
+                }
+                if (sources.isEmpty() && native.isEmpty()) Text("No matching verified-format listing. Search a repository or import a source.")
+                if (AppFeaturePolicy.pluginsEnabled && group in listOf("All", "Nuvio") && category in listOf("All","Plugins","Repositories")) {
+                    OutlinedButton(onClick = { pluginImport = true; tab = "Import Source" }) { Text("Import Nuvio plugin repository") }
+                }
+            }
+            "Installed", "Update" -> {
+                val updating = tab == "Update"
+                if (updating) {
+                    Button(onClick = { AddonRepository.refreshAll(); if (AppFeaturePolicy.pluginsEnabled) PluginRepository.refreshAll() }) { Text("Check / refresh all") }
+                    Text("Refreshes live add-on manifests and plugin repositories. Signed packages require re-import of the new signed version.")
+                }
+                if (addons.addons.isEmpty() && plugins.repositories.isEmpty()) Text("No installed sources in this profile.")
+                addons.addons.forEach { addon ->
+                    NuvioSurfaceCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(addon.displayTitle, style = MaterialTheme.typography.titleMedium)
+                            Text("Add-on · ${addon.manifest?.version ?: "Version unavailable"}")
+                            addon.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            if (addon.isRefreshing) Text("Refreshing…")
+                            if (updating) OutlinedButton(enabled = !addon.isRefreshing, onClick = { AddonRepository.refreshAddon(addon.manifestUrl,true) }) { Text("Refresh manifest") }
+                            else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Enabled", modifier = Modifier.weight(1f))
+                                    Switch(checked = addon.enabled, onCheckedChange = { AddonRepository.setAddonEnabled(addon.manifestUrl,it) })
+                                }
+                                TextButton(onClick = { remove = addon.manifestUrl to false }) { Text("Uninstall") }
+                            }
+                        }
+                    }
+                }
+                plugins.repositories.forEach { repo ->
+                    NuvioSurfaceCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(repo.name, style = MaterialTheme.typography.titleMedium)
+                            Text("Plugin repository · ${repo.version ?: "Version unavailable"}")
+                            repo.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            if (repo.isRefreshing) Text("Refreshing…")
+                            if (updating) OutlinedButton(enabled = !repo.isRefreshing, onClick = { PluginRepository.refreshRepository(repo.manifestUrl,true) }) { Text("Update repository") }
+                            else {
+                                plugins.scrapers.filter { it.repositoryUrl == repo.manifestUrl }.forEach { scraper ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(scraper.name, modifier = Modifier.weight(1f))
+                                        Switch(checked = scraper.enabled, onCheckedChange = { PluginRepository.toggleScraper(scraper.id,it) })
+                                    }
+                                }
+                                TextButton(onClick = { remove = repo.manifestUrl to true }) { Text("Uninstall repository") }
+                            }
+                        }
+                    }
+                }
+            }
+            "Import Source" -> {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = !pluginImport,onClick = { pluginImport = false },label = { Text("Add-on / Branch extension") })
+                    if (AppFeaturePolicy.pluginsEnabled) FilterChip(selected = pluginImport,onClick = { pluginImport = true },label = { Text("Nuvio plugin repo") })
+                }
+                if (pluginImport && AppFeaturePolicy.pluginsEnabled) {
+                    NuvioInputField(value = repositoryInput, onValueChange = { repositoryInput = it }, placeholder = "Plugin repository manifest URL")
+                    Button(enabled = !installBusy && repositoryInput.isNotBlank(), onClick = {
+                        val url = repositoryInput.trim()
+                        review = BranchStoreEntry("Plugin repository", url, "Nuvio", listOf("Repositories"), format = "nuvio-repository")
+                    }) { Text("Review and install") }
+                } else {
+                    key(importFormat,importUrl) {
+                        AddonsPageHeader(modifier = Modifier.fillMaxWidth(), storeImportOnly = true,
+                            initialFormat = importFormat, initialUrl = importUrl)
+                    }
+                }
+            }
+        }
+    }
+    if (tab != "Import Source" || pluginImport) tracking?.let { manifest ->
+        TrackingAddonConsentDialog(manifest = manifest, onInstall = {
+            if (!installBusy) {
+                installBusy = true
+                scope.launch {
+                    try { message = when (val result = AddonRepository.installWithTrackingConsent(manifest)) {
+                        is AddAddonResult.Success -> "Installed: ${result.manifest.name}"
+                        is AddAddonResult.Error -> result.message
+                        is AddAddonResult.TrackingConsentRequired -> "Consent is still required"
+                    } }
+                    finally { installBusy = false }
+                }
+            }
+        }, onDismiss = AddonRepository::dismissTrackingConsent)
+    }
+    review?.let { entry ->
+        AlertDialog(onDismissRequest = { review = null }, title = { Text("Review plugin repository") },
+            text = { Text("This repository may execute third-party code. Install only from a publisher you trust.\n${entry.url}") },
+            confirmButton = { TextButton(onClick = { review = null; install(entry) }) { Text("Install") } },
+            dismissButton = { TextButton(onClick = { review = null }) { Text("Cancel") } })
+    }
+    remove?.let { (url,isPlugin) ->
+        AlertDialog(onDismissRequest = { remove = null }, title = { Text("Uninstall source?") },
+            confirmButton = { TextButton(onClick = {
+                if (isPlugin) PluginRepository.removeRepository(url) else AddonRepository.removeAddon(url)
+                remove = null
+            }) { Text("Uninstall") } }, dismissButton = { TextButton(onClick = { remove = null }) { Text("Cancel") } })
+    }
+}
+'''
+
+def integrate_extension_store(m):
+    """Use the existing per-profile repositories, signed importer and runtime."""
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    p=common/'features/addons/BranchExtensionStore.kt'
+    p.write_text(STORE_SOURCE,encoding='utf-8')
+    p=common/'features/addons/AddonsScreen.kt'
+    change(p,'''private fun AddonsPageHeader(
+    modifier: Modifier = Modifier,
+)''','''internal fun AddonsPageHeader(
+    modifier: Modifier = Modifier,
+    storeImportOnly: Boolean = false,
+    initialFormat: String = "",
+    initialUrl: String = "",
+)''')
+    change(p,'var addonUrl by rememberSaveable { mutableStateOf("") }','var addonUrl by rememberSaveable { mutableStateOf(initialUrl) }')
+    change(p,'var branchFormat by rememberSaveable { mutableStateOf("") }','var branchFormat by rememberSaveable { mutableStateOf(initialFormat) }')
+    change(p,'''        SectionHeader(stringResource(Res.string.addons_section_overview))
+        OverviewCard(overview = overview)''','''        if (!storeImportOnly) {
+            SectionHeader(stringResource(Res.string.addons_section_overview))
+            OverviewCard(overview = overview)
+        }''')
+    change(p,'''        SectionHeader(stringResource(Res.string.addons_section_installed))
+        if (uiState.addons.isEmpty()) {
+            EmptyStateCard(usePersonalMediaCopy = usePersonalMediaCopy)
+        }''','''        if (!storeImportOnly) {
+            SectionHeader(stringResource(Res.string.addons_section_installed))
+            if (uiState.addons.isEmpty()) {
+                EmptyStateCard(usePersonalMediaCopy = usePersonalMediaCopy)
+            }
+        }''')
+    # A reviewed package must not survive closing a store import view.
+    change(p,'    val pickBranchPackage = rememberBranchPackagePicker { bytes -> signedBytes = bytes }','''    val pickBranchPackage = rememberBranchPackagePicker { bytes -> signedBytes = bytes }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { cancelBranchSigned() }
+    }''')
+    p=common/'features/settings/SettingsModels.kt'
+    change(p,'    Addons(\n', '''    BranchExtensionStore(
+        titleRes = Res.string.branch_extension_store_title,
+        category = SettingsCategory.Watch,
+        parentPage = ContentDiscovery,
+    ),
+    BranchStore(
+        titleRes = Res.string.branch_store_title,
+        category = SettingsCategory.Watch,
+        parentPage = ContentDiscovery,
+    ),
+    Addons(
+''')
+    change(p,'        SettingsPage.Addons -> Icons.Default.Extension','''        SettingsPage.BranchExtensionStore -> Icons.Default.Extension
+        SettingsPage.BranchStore -> Icons.Default.GridView
+        SettingsPage.Addons -> Icons.Default.Extension''')
+    p=common/'features/settings/ContentDiscoverySettingsPage.kt'
+    change(p,'    onAddonsClick: () -> Unit,','''    onExtensionStoreClick: () -> Unit,
+    onBranchStoreClick: () -> Unit,
+    onAddonsClick: () -> Unit,''')
+    change(p,'''                SettingsNavigationRow(
+                    title = stringResource(Res.string.compose_settings_page_addons),''','''                SettingsNavigationRow(
+                    title = "Extension Store",
+                    description = "Discover, install and manage sources",
+                    isTablet = isTablet,
+                    onClick = onExtensionStoreClick,
+                )
+                SettingsNavigationRow(
+                    title = "Branch Store",
+                    description = "Coming Soon",
+                    isTablet = isTablet,
+                    onClick = onBranchStoreClick,
+                )
+                SettingsNavigationRow(
+                    title = stringResource(Res.string.compose_settings_page_addons),''')
+    p=common/'features/settings/SettingsScreen.kt'
+    change(p,'''                SettingsPage.ContentDiscovery -> contentDiscoveryContent(
+                    isTablet = false,
+                    showPluginsEntry = AppFeaturePolicy.pluginsEnabled,''','''                SettingsPage.BranchExtensionStore -> com.nuvio.app.features.addons.branchExtensionStoreContent()
+                SettingsPage.BranchStore -> com.nuvio.app.features.addons.branchComingSoonContent()
+                SettingsPage.ContentDiscovery -> contentDiscoveryContent(
+                    isTablet = false,
+                    showPluginsEntry = AppFeaturePolicy.pluginsEnabled,
+                    onExtensionStoreClick = { onPageChange(SettingsPage.BranchExtensionStore) },
+                    onBranchStoreClick = { onPageChange(SettingsPage.BranchStore) },''')
+    change(p,'''                    SettingsPage.ContentDiscovery -> contentDiscoveryContent(
+                        isTablet = true,
+                        showPluginsEntry = AppFeaturePolicy.pluginsEnabled,''','''                    SettingsPage.BranchExtensionStore -> com.nuvio.app.features.addons.branchExtensionStoreContent()
+                    SettingsPage.BranchStore -> com.nuvio.app.features.addons.branchComingSoonContent()
+                    SettingsPage.ContentDiscovery -> contentDiscoveryContent(
+                        isTablet = true,
+                        showPluginsEntry = AppFeaturePolicy.pluginsEnabled,
+                        onExtensionStoreClick = { openInlinePage(SettingsPage.BranchExtensionStore) },
+                        onBranchStoreClick = { openInlinePage(SettingsPage.BranchStore) },''')
+    # Kotlin extensions are imported and called on the current LazyListScope.
+    s=p.read_text()
+    s=s.replace('import com.nuvio.app.features.whatsnew.WhatsNewSettingsScreen','''import com.nuvio.app.features.whatsnew.WhatsNewSettingsScreen
+import com.nuvio.app.features.addons.branchExtensionStoreContent
+import com.nuvio.app.features.addons.branchComingSoonContent''')
+    s=s.replace('-> com.nuvio.app.features.addons.branchExtensionStoreContent()', '-> branchExtensionStoreContent()')
+    s=s.replace('-> com.nuvio.app.features.addons.branchComingSoonContent()', '-> branchComingSoonContent()')
+    p.write_text(s)
+    p=m/'composeApp/src/commonMain/composeResources/values/strings.xml'
+    change(p,'</resources>','''    <string name="branch_extension_store_title">Extension Store</string>
+    <string name="branch_store_title">Branch Store</string>
+</resources>''')
+    p=common/'features/settings/SettingsSearch.kt'
+    change(p,'''    addPage(
+        page = SettingsPage.Addons,
+        key = "addons",''','''    addPage(
+        page = SettingsPage.BranchExtensionStore,
+        key = "branch-extension-store",
+        title = "Extension Store",
+        description = "Discover, install and manage sources",
+    )
+    addPage(
+        page = SettingsPage.BranchStore,
+        key = "branch-store",
+        title = "Branch Store",
+        description = "Coming Soon",
+    )
+    addPage(
+        page = SettingsPage.Addons,
+        key = "addons",''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/addons/BranchSourceDiscoveryTest.kt'
+    tests.parent.mkdir(parents=True,exist_ok=True)
+    tests.write_text('''package com.nuvio.app.features.addons
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.test.assertFails
+
+class BranchSourceDiscoveryTest {
+    @Test fun directoryDeduplicatesAndCategorizes() {
+        val entry = """{"transportUrl":"https://example.org/manifest.json","manifest":{"name":"Example","version":"1.0","resources":["catalog",{"name":"meta"}]}}"""
+        val results = BranchSourceDiscovery.parseDirectory("[$entry,$entry]")
+        assertEquals(1, results.size)
+        assertEquals(listOf("Catalogs","Metadata"), results.single().categories)
+    }
+
+    @Test fun rejectsUnsafeUrlsAndUnknownResources() {
+        assertFalse(BranchSourceDiscovery.httpsManifest("http://example.org/manifest.json"))
+        assertFalse(BranchSourceDiscovery.httpsManifest("https://user@example.org/manifest.json"))
+        assertFalse(BranchSourceDiscovery.httpsManifest("https://127.0.0.1/manifest.json"))
+        assertFalse(BranchSourceDiscovery.httpsManifest("https://localhost/manifest.json"))
+        assertFalse(BranchSourceDiscovery.httpsManifest("https://example.org/other.json"))
+        assertTrue(BranchSourceDiscovery.httpsManifest("https://example.org/manifest.json"))
+        assertEquals(0, BranchSourceDiscovery.parseDirectory("""[{"transportUrl":"https://example.org/manifest.json","manifest":{"name":"Unknown","resources":["unknown"]}}]""").size)
+        assertFails { BranchSourceDiscovery.parseDirectory("{}") }
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -604,7 +1340,10 @@ class BranchMobileHost(context: Context) {
     integrate_signed(m)
     integrate_signed_file(m)
     integrate_branding(m,b)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: engine, legacy and signed HTTPS/file source installer, FR-Badges, profile cleanup, Branch About; APK compilation/device verification and signing continuity pending'},indent=2))
+    integrate_mobile_cleanup(m,b)
+    integrate_extension_store(m)
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, mobile email login layout and Extension Store; Android compile, full ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
+
