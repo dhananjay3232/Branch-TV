@@ -698,7 +698,28 @@ jobs:
       - name: Install mobile base Android toolchain
         run: |
           set -euo pipefail
-          sdkmanager --install 'platforms;android-37' 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1' 'platform-tools'
+          sdkmanager --list --channel=3 > "$RUNNER_TEMP/mobile-sdk-packages.txt"
+          platform=""
+          for candidate in android-37.1 android-37 android-36.1 android-36; do
+            if awk -F '|' -v package="platforms;$candidate" '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 == package) found=1 } END { exit !found }' "$RUNNER_TEMP/mobile-sdk-packages.txt"; then
+              platform="$candidate"
+              break
+            fi
+          done
+          test -n "$platform"
+          sdkmanager --install --channel=3 "platforms;$platform" 'build-tools;36.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1' 'platform-tools'
+          export BRANCH_PLATFORM="$platform"
+          python3 - <<'PY'
+          import os, pathlib, re
+          p=pathlib.Path("mobile-base/gradle/libs.versions.toml")
+          sdk=os.environ["BRANCH_PLATFORM"].removeprefix("android-").split(".")
+          major=sdk[0]; minor=sdk[1] if len(sdk)>1 else "0"
+          s=p.read_text()
+          s,n=re.subn(r'^android-compileSdk = "[0-9]+"$',f'android-compileSdk = "{major}"',s,flags=re.M); assert n==1
+          s,n=re.subn(r'^android-compileSdkMinor = "[0-9]+"$',f'android-compileSdkMinor = "{minor}"',s,flags=re.M); assert n==1
+          p.write_text(s)
+          print(f"Compile platform selected from available packages: {major}.{minor}")
+          PY
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
       - name: Reconstruct existing Branch source and native runtime
@@ -740,7 +761,7 @@ jobs:
               libs={p.split('/')[1] for p in z.namelist() if p.startswith('lib/') and p.endswith('.so')}
               assert libs=={'arm64-v8a'},libs
               assert 'lib/arm64-v8a/libbranch_native_provider.so' in z.namelist()
-          aapt=pathlib.Path(os.environ['ANDROID_HOME'])/'build-tools/37.0.0/aapt'
+          aapt=pathlib.Path(os.environ['ANDROID_HOME'])/'build-tools/36.0.0/aapt'
           meta=subprocess.check_output([str(aapt),'dump','badging',str(files[0])],text=True)
           assert "package: name='tv.branch.mobile.debug'" in meta
           out=pathlib.Path(os.environ['RUNNER_TEMP'])/'branch-direct-diagnostic'; out.mkdir()
