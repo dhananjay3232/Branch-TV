@@ -346,6 +346,134 @@ jobs:
           private fun AuthQrCodeBlock(''')
           print("FR-Badges preset and mobile browser login prepared.")
           PY
+      - name: Repair touch on existing Branch Mobile controls
+        if: matrix.target == 'mobile'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          src = root / "app/src/main/java/com/nuvio/tv"
+          helper = src / "ui/components/BranchMobileTap.kt"
+          helper.write_text('''package com.nuvio.tv.ui.components
+          
+          import androidx.compose.foundation.gestures.detectTapGestures
+          import androidx.compose.runtime.rememberUpdatedState
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.composed
+          import androidx.compose.ui.input.pointer.pointerInput
+          import com.nuvio.tv.BuildConfig
+          
+          /**
+           * Touch fallback for TV-oriented controls on the dedicated phone build.
+           * Consumed gestures (including native clicks and scroll gestures) are not
+           * handled again. Key handling and existing appearance remain unchanged.
+           */
+          internal fun Modifier.branchMobileTap(
+              enabled: Boolean = true,
+              onLongClick: (() -> Unit)? = null,
+              onClick: () -> Unit
+          ): Modifier {
+              if (BuildConfig.BRANCH_TARGET != "mobile" || !enabled) return this
+              return composed {
+                  val click = rememberUpdatedState(onClick)
+                  val longClick = rememberUpdatedState(onLongClick)
+                  Modifier.pointerInput(onLongClick != null) {
+                      detectTapGestures(
+                          onLongPress = if (onLongClick != null) { { longClick.value?.invoke(); Unit } } else null,
+                          onTap = { click.value.invoke() }
+                      )
+                  }
+              }
+          }
+          ''', encoding="utf-8")
+          
+          def patch(file, changes):
+              p = src / file
+              s = p.read_text(encoding="utf-8")
+              assert "import com.nuvio.tv.ui.components.branchMobileTap" not in s, file
+              first_import = s.index("\nimport ")
+              s = s[:first_import] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[first_import:]
+              for old, new, count in changes:
+                  actual = s.count(old)
+                  if actual != count:
+                      raise RuntimeError(f"{file}: expected {count}, found {actual}: {old[:100]!r}")
+                  s = s.replace(old, new)
+              p.write_text(s, encoding="utf-8")
+              print(f"Touch fallback applied: {file}")
+          
+          patch("ui/screens/account/AuthQrSignInScreen.kt", [
+              ("modifier = if (focusMainAction) Modifier.focusRequester(initialFocusRequester) else Modifier,", 
+               "modifier = (if (focusMainAction) Modifier.focusRequester(initialFocusRequester) else Modifier).branchMobileTap(enabled = !uiState.isLoading, onClick = onRefreshOrSignOut),", 1),
+              ("""modifier = if (!focusEmail && !focusMainAction) {
+                              Modifier.focusRequester(initialFocusRequester)
+                          } else {
+                              Modifier
+                          },""",
+               """modifier = (if (!focusEmail && !focusMainAction) {
+                              Modifier.focusRequester(initialFocusRequester)
+                          } else {
+                              Modifier
+                          }).branchMobileTap(onClick = onBackOrContinue),""", 1),
+              ("""onClick = submit,
+                      enabled = canSignIn,
+                      modifier = Modifier.fillMaxWidth(),""",
+               """onClick = submit,
+                      enabled = canSignIn,
+                      modifier = Modifier.fillMaxWidth().branchMobileTap(enabled = canSignIn, onClick = submit),""", 1),
+              ("""    Button(
+                  onClick = {
+                      val target = url ?: return@Button
+                      openError = runCatching {
+                          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                      }.isFailure
+                  },
+                  enabled = url != null && !uiState.isLoading,
+                  modifier = Modifier.fillMaxWidth()
+              )""",
+               """    // This screen is only reached in the dedicated mobile APK. Use a
+              // standard phone button so browser authorization is not key-dependent.
+              androidx.compose.material3.Button(
+                  onClick = {
+                      val target = url
+                      if (target != null) {
+                          openError = runCatching {
+                              context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                          }.isFailure
+                      }
+                  },
+                  enabled = url != null && !uiState.isLoading,
+                  modifier = Modifier.fillMaxWidth(),
+                  colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                      containerColor = AuthSecondaryButtonBackground,
+                      contentColor = AuthTextPrimary,
+                      disabledContainerColor = AuthSecondaryButtonBackground.copy(alpha = 0.45f),
+                      disabledContentColor = AuthTextSecondary
+                  )
+              )""", 1),
+          ])
+          patch("ui/screens/settings/CinemaSettingsShell.kt", [
+              ("Card(onClick = onClick, modifier = modifier, colors = colors", "Card(onClick = onClick, modifier = modifier.branchMobileTap(onClick = onClick), colors = colors", 1),
+              ("onClick = onClick,\n        modifier = modifier,\n        colors = CardDefaults.colors(", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick),\n        colors = CardDefaults.colors(", 1),
+          ])
+          patch("ui/screens/settings/SettingsDesignSystem.kt", [
+              ("onClick = onClick,\n        modifier = appliedModifier\n", "onClick = onClick,\n        modifier = appliedModifier.branchMobileTap(onClick = onClick)\n", 2),
+              ("onClick = onClick,\n        enabled = enabled,\n        modifier = modifier,\n", "onClick = onClick,\n        enabled = enabled,\n        modifier = modifier.branchMobileTap(enabled = enabled, onClick = onClick),\n", 1),
+              ("onClick = onClick,\n        modifier = modifier.onFocusChanged", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick).onFocusChanged", 1),
+          ])
+          patch("MainActivity.kt", [
+              ("onClick = onClick,\n        modifier = modifier\n            .height(NuvioComponents.tokens.sidebar.itemHeight)", "onClick = onClick,\n        modifier = modifier.branchMobileTap(onClick = onClick)\n            .height(NuvioComponents.tokens.sidebar.itemHeight)", 1),
+          ])
+          patch("ui/screens/detail/HeroSection.kt", [
+              ("modifier = modifier\n            .then(if (cinema) Modifier.height(33.dp).buttonBlur", "modifier = modifier.branchMobileTap(enabled = enabled, onLongClick = onLongPress, onClick = onClick)\n            .then(if (cinema) Modifier.height(33.dp).buttonBlur", 1),
+              ("modifier = Modifier\n            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)\n            .size(if (cinema) 33.dp else NuvioTheme.spacing.xxxl)", "modifier = Modifier.branchMobileTap(enabled = enabled, onLongClick = onLongPress, onClick = onClick)\n            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)\n            .size(if (cinema) 33.dp else NuvioTheme.spacing.xxxl)", 1),
+          ])
+          patch("ui/screens/player/CinemaPlayerControls.kt", [
+              ("interactionSource = interactions,\n        modifier = modifier\n            .height(33.dp).widthIn", "interactionSource = interactions,\n        modifier = modifier.branchMobileTap(onLongClick = onLongClick, onClick = onClick)\n            .height(33.dp).widthIn", 1),
+          ])
+          print("Existing mobile UI touch repair complete; TV modifier is a no-op.")
+          PY
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
