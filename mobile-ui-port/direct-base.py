@@ -1767,6 +1767,273 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle''')
     change(host_test,'        AppIconPlatform.saveSelectedIconKey("unknown")\n        assertTrue(AppIconPlatform.activateIcon(AppIconOption.EMERALD.platformName))\n        AppIconRepository.ensureLoaded()\n        assertEquals(AppIconOption.EMERALD, AppIconRepository.state.value.selected)\n        assertEquals(AppIconOption.EMERALD.key, AppIconPlatform.loadSelectedIconKey())','        assertTrue(AppIconPlatform.activateIcon(AppIconOption.EMERALD.platformName))\n        AppIconPlatform.saveSelectedIconKey("unknown")\n        reloadRepository()\n        assertEquals(AppIconOption.ORIGINAL, AppIconRepository.state.value.selected)\n        assertEquals(AppIconOption.ORIGINAL.key, AppIconPlatform.loadSelectedIconKey())')
 
 
+def integrate_mobile_video_splash(m, video):
+    """Use the supplied silent Branch intro on Android mobile only."""
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    android=m/'composeApp/src/androidMain'
+    ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+    raw=android/'res/raw'
+    raw.mkdir(parents=True,exist_ok=True)
+    assert video.is_file() and video.read_bytes()[4:8]==b'ftyp'
+    shutil.copyfile(video,raw/'branch_mobile_splash.mp4')
+    launch=common/'LaunchAnimation.kt'
+    change(launch,'''    val finish by rememberUpdatedState(onFinished)
+    val iconState by remember {''','''    val iconState by remember {''')
+    change(launch,'''    LaunchedEffect(Unit) {
+        delay(500)
+        finish()
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Image(painterResource(iconState.selected.previewResource), "Branch",
+            modifier = Modifier.size(144.dp))
+        Text("BRANCH", style = MaterialTheme.typography.headlineMedium)
+        Text("Powered by Branch Giant Engine", style = MaterialTheme.typography.bodySmall)
+    }
+''','''    BranchLaunchVideo(onFinished = onFinished) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Image(painterResource(iconState.selected.previewResource), "Branch",
+                modifier = Modifier.size(144.dp))
+            Text("BRANCH", style = MaterialTheme.typography.headlineMedium)
+            Text("Powered by Branch Giant Engine", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+''')
+    # The platform abstraction leaves the common startup coordinator and TV untouched.
+    (common/'BranchLaunchVideo.kt').write_text('''package com.nuvio.app
+
+import androidx.compose.runtime.Composable
+
+@Composable
+internal expect fun BranchLaunchVideo(
+    onFinished: () -> Unit,
+    fallback: @Composable () -> Unit,
+)
+''')
+    ios.mkdir(parents=True,exist_ok=True)
+    (ios/'BranchLaunchVideo.ios.kt').write_text('''package com.nuvio.app
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.delay
+
+@Composable
+internal actual fun BranchLaunchVideo(onFinished: () -> Unit, fallback: @Composable () -> Unit) {
+    val finish by rememberUpdatedState(onFinished)
+    fallback()
+    LaunchedEffect(Unit) {
+        delay(500)
+        finish()
+    }
+}
+''')
+    (android/'kotlin/com/nuvio/app/BranchLaunchVideo.android.kt').write_text('''package com.nuvio.app
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+
+@Composable
+internal actual fun BranchLaunchVideo(
+    onFinished: () -> Unit,
+    fallback: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val finish by rememberUpdatedState(onFinished)
+    var finished by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var firstFrame by remember { mutableStateOf(false) }
+    val complete: () -> Unit = {
+        if (!finished) {
+            finished = true
+            finish()
+        }
+    }
+    val controller = remember(context) {
+        BranchSplashPlayer(
+            context.applicationContext,
+            onFirstFrame = { firstFrame = true },
+            onComplete = complete,
+            onFailure = { failed = true },
+        )
+    }
+    DisposableEffect(lifecycle, controller) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> controller.setResumed(true)
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> controller.setResumed(false)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        controller.setResumed(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        onDispose {
+            lifecycle.removeObserver(observer)
+            controller.close()
+        }
+    }
+    // Never allow decoder/resource errors to leave the app stuck on its intro.
+    LaunchedEffect(failed) {
+        if (failed) {
+            controller.close()
+            delay(400)
+            complete()
+        }
+    }
+    // Independent guard, including a decoder that never calls onPrepared.
+    // The original app gate also retains its existing five-second deadline.
+    LaunchedEffect(Unit) {
+        delay(4900)
+        complete()
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Preserve the complete 16:9 logo animation in portrait and landscape.
+        // No rotation lock, cropping, stretching, network stream or audio.
+        val videoWidth = minOf(maxWidth, maxHeight * (16f / 9f))
+        if (!firstFrame || failed) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { fallback() }
+        }
+        if (!failed) {
+            AndroidView(
+                modifier = Modifier.width(videoWidth).aspectRatio(16f / 9f),
+                factory = { viewContext ->
+                    TextureView(viewContext).apply {
+                        isOpaque = false
+                        surfaceTextureListener = controller
+                    }
+                },
+            )
+        }
+    }
+}
+
+private class BranchSplashPlayer(
+    private val context: Context,
+    private val onFirstFrame: () -> Unit,
+    private val onComplete: () -> Unit,
+    private val onFailure: () -> Unit,
+) : TextureView.SurfaceTextureListener {
+    private var player: MediaPlayer? = null
+    private var surface: Surface? = null
+    private var prepared = false
+    private var resumed = false
+    private var ended = false
+    private var closed = false
+
+    fun setResumed(value: Boolean) {
+        resumed = value
+        val active = player ?: return
+        if (!prepared || ended || closed) return
+        runCatching {
+            if (value && !active.isPlaying) active.start()
+            if (!value && active.isPlaying) active.pause()
+        }.onFailure { fail() }
+    }
+
+    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+        if (closed || ended) return
+        releaseMedia()
+        runCatching {
+            val output = Surface(texture)
+            surface = output
+            val media = MediaPlayer()
+            player = media
+            media.setSurface(output)
+            media.setVolume(0f, 0f)
+            media.isLooping = false
+            media.setOnPreparedListener { ready ->
+                if (player === ready && !closed && !ended) {
+                    prepared = true
+                    setResumed(resumed)
+                }
+            }
+            media.setOnInfoListener { active, what, _ ->
+                if (player === active && !closed && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    onFirstFrame()
+                }
+                false
+            }
+            media.setOnCompletionListener { active ->
+                if (player === active && !closed && !ended) {
+                    ended = true
+                    onComplete()
+                }
+            }
+            media.setOnErrorListener { active, _, _ ->
+                if (player === active && !closed) fail()
+                true
+            }
+            val uri = Uri.parse("android.resource://" + context.packageName + "/" + R.raw.branch_mobile_splash)
+            media.setDataSource(context, uri)
+            media.prepareAsync()
+        }.onFailure { fail() }
+    }
+
+    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+        releaseMedia()
+        return true
+    }
+
+    private fun fail() {
+        if (closed || ended) return
+        ended = true
+        releaseMedia()
+        onFailure()
+    }
+
+    private fun releaseMedia() {
+        prepared = false
+        val active = player
+        player = null
+        runCatching { active?.release() }
+        runCatching { surface?.release() }
+        surface = null
+    }
+
+    fun close() {
+        closed = true
+        releaseMedia()
+    }
+}
+''')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -1916,9 +2183,10 @@ class BranchMobileHost(context: Context) {
     integrate_branding(m,b)
     integrate_mobile_cleanup(m,b)
     integrate_branch_logos(m,Path(__file__).resolve().parent/'logos')
+    integrate_mobile_video_splash(m,Path(__file__).resolve().parent/'splash'/'branch_mobile_splash.mp4')
     integrate_extension_store(m)
     integrate_repository_store(m)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding and nine selectable logos, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
