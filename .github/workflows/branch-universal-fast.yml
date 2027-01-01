@@ -896,6 +896,119 @@ jobs:
           PY
           cd "$RUNNER_TEMP/branch-source"
           sha256sum -c "$RUNNER_TEMP/branch-engine-before.sha256"
+      - name: Complete mobile login and source installer touch input
+        if: matrix.target == 'mobile'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path(os.environ["RUNNER_TEMP"]) / "branch-source"
+          src = root / "app/src/main/java/com/nuvio/tv"
+          res = root / "app/src/main/res"
+          
+          def change(p, old, new):
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, (str(p), old[:100], s.count(old))
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          
+          def add_touch_import(p):
+              s = p.read_text(encoding="utf-8")
+              if "import com.nuvio.tv.ui.components.branchMobileTap\n" not in s:
+                  i = s.index("\nimport ")
+                  p.write_text(s[:i] + "\nimport com.nuvio.tv.ui.components.branchMobileTap" + s[i:], encoding="utf-8")
+          
+          # Use native touch and IME semantics in the existing account form on phones.
+          p = src / "ui/screens/account/InputField.kt"
+          change(p, "    val textFieldFocusRequester = remember { FocusRequester() }", '''    if (com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile") {
+                  val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+                  val keyboard = LocalSoftwareKeyboardController.current
+                  androidx.compose.material3.OutlinedTextField(
+                      value = value,
+                      onValueChange = onValueChange,
+                      modifier = modifier.fillMaxWidth(),
+                      singleLine = true,
+                      label = { androidx.compose.material3.Text(placeholder) },
+                      shape = RoundedCornerShape(NuvioTheme.radii.md),
+                      keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
+                      keyboardActions = KeyboardActions(
+                          onDone = { onImeAction(); keyboard?.hide() },
+                          onNext = { onImeAction(); focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Next) }
+                      ),
+                      visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                      colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                          focusedTextColor = NuvioTheme.colors.TextPrimary,
+                          unfocusedTextColor = NuvioTheme.colors.TextPrimary,
+                          focusedBorderColor = Color(0xFF68E6B5),
+                          unfocusedBorderColor = NuvioTheme.colors.Border,
+                          focusedLabelColor = Color(0xFF68E6B5),
+                          unfocusedLabelColor = NuvioTheme.colors.TextSecondary,
+                          cursorColor = Color(0xFF68E6B5)
+                      )
+                  )
+                  return
+              }
+              val textFieldFocusRequester = remember { FocusRequester() }''')
+          p = src / "ui/screens/account/AuthQrSignInScreen.kt"
+          change(p, 'var password by rememberSaveable { mutableStateOf("") }', 'var password by remember { mutableStateOf("") }')
+          p = src / "ui/screens/account/AccountSettingsContent.kt"
+          for part in ("title", "subtitle"):
+              change(p, f"if (viewModel.usesEmailPasswordLogin) R.string.account_signin_email_{part} else R.string.account_signin_qr_{part}",
+                  f'''when {{
+                                          viewModel.usesEmailPasswordLogin -> R.string.account_signin_email_{part}
+                                          com.nuvio.tv.BuildConfig.BRANCH_TARGET == "mobile" -> R.string.branch_mobile_signin_{part}
+                                          else -> R.string.account_signin_qr_{part}
+                                      }}''')
+          # Preserve the existing format-specific installers and validation. Make their controls tappable.
+          p = src / "ui/screens/addon/AddonManagerScreen.kt"
+          add_touch_import(p)
+          change(p, '''onClick = { isEditing = true },
+                                              modifier = Modifier
+                                                  .weight(1f)''', '''onClick = { isEditing = true },
+                                              modifier = Modifier
+                                                  .weight(1f)
+                                                  .branchMobileTap(onClick = { isEditing = true })''')
+          change(p, '''enabled = !uiState.isInstalling,
+                                              modifier = Modifier
+                                                  .focusRequester(installButtonFocusRequester)''', '''enabled = !uiState.isInstalling,
+                                              modifier = Modifier
+                                                  .branchMobileTap(enabled = !uiState.isInstalling, onClick = {
+                                                      viewModel.installAddon()
+                                                      isEditing = false
+                                                      keyboardController?.hide()
+                                                      runCatching { installButtonFocusRequester.requestFocus() }
+                                                  })
+                                                  .focusRequester(installButtonFocusRequester)''')
+          p = src / "ui/screens/plugin/PluginScreen.kt"
+          add_touch_import(p)
+          change(p, '''onClick = { isEditing = true },
+                              modifier = Modifier.weight(1f),''', '''onClick = { isEditing = true },
+                              modifier = Modifier.weight(1f).branchMobileTap(onClick = { isEditing = true }),''')
+          change(p, '''enabled = !isLoading && url.isNotBlank(),
+                              modifier = Modifier
+                                  .focusRequester(submitFocusRequester)''', '''enabled = !isLoading && url.isNotBlank(),
+                              modifier = Modifier
+                                  .branchMobileTap(enabled = !isLoading && url.isNotBlank(), onClick = {
+                                      onConfirm()
+                                      isEditing = false
+                                      keyboardController?.hide()
+                                      runCatching { submitFocusRequester.requestFocus() }
+                                  })
+                                  .focusRequester(submitFocusRequester)''')
+          for folder, strings in {
+              "values": ("Sign in", "Sign in securely on this phone"),
+              "values-hi": ("लॉगिन करें", "इसी मोबाइल में सुरक्षित लॉगिन करें"),
+              "values-mr": ("लॉगिन करा", "याच मोबाइलवर सुरक्षित लॉगिन करा"),
+          }.items():
+              d = res / folder
+              d.mkdir(parents=True, exist_ok=True)
+              f = d / "branch_mobile_signin.xml"
+              assert not f.exists()
+              f.write_text(f'<resources>\n    <string name="branch_mobile_signin_title">{strings[0]}</string>\n    <string name="branch_mobile_signin_subtitle">{strings[1]}</string>\n</resources>\n', encoding="utf-8")
+          print("Native mobile account inputs, account labels and source installer touch controls prepared.")
+          PY
+          cd "$RUNNER_TEMP/branch-source"
+          sha256sum -c "$RUNNER_TEMP/branch-engine-before.sha256"
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
