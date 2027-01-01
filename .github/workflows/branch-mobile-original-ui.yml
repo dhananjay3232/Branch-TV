@@ -683,7 +683,7 @@ jobs:
           path: mobile-base
           persist-credentials: false
           lfs: true
-          submodules: recursive
+          submodules: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
