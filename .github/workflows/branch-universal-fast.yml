@@ -1,10 +1,11 @@
-name: Branch TV + Mobile APKs (Fast Cached)
+name: Branch Mobile APK (Update-safe)
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/branch-universal-fast.yml'
+    inputs:
+      allow_signing_migration:
+        description: 'Allow one-time migration ONLY if the old signing key cannot be recovered (backup required)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -19,18 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: TV 32-bit
-            target: tv
-            abi: armeabi-v7a
-            apk: Branch-TV-32bit.apk
-          - label: TV 64-bit
-            target: tv
-            abi: arm64-v8a
-            apk: Branch-TV-64bit.apk
           - label: Mobile 64-bit
             target: mobile
             abi: arm64-v8a
-            apk: Branch-Mobile-64bit.apk
+            apk: Branch-Mobile-64bit-Build-${{ github.run_number }}.apk
     env:
       BRANCH_TARGET: ${{ matrix.target }}
       BRANCH_ABI: ${{ matrix.abi }}
@@ -41,6 +34,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Load permanent mobile signing key
+        env:
+          BRANCH_MOBILE_KEYSTORE_B64: ${{ secrets.BRANCH_MOBILE_KEYSTORE_B64 }}
+          BRANCH_MOBILE_KEYSTORE_PASSWORD: ${{ secrets.BRANCH_MOBILE_KEYSTORE_PASSWORD }}
+          BRANCH_MOBILE_KEY_ALIAS: ${{ secrets.BRANCH_MOBILE_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BRANCH_MOBILE_KEYSTORE_B64" ] || [ -z "$BRANCH_MOBILE_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Configure the permanent Branch Mobile keystore secrets before running this workflow."
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/branch-mobile-signing.keystore"
+          printf '%s' "$BRANCH_MOBILE_KEYSTORE_B64" | base64 --decode > "$key"
+          alias="${BRANCH_MOBILE_KEY_ALIAS:-branch-mobile}"
+          fingerprint="$(keytool -exportcert -keystore "$key" -alias "$alias" -storepass:env BRANCH_MOBILE_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          test "${#fingerprint}" -eq 64
+          echo "BRANCH_SIGNER_SHA256=$fingerprint" >> "$GITHUB_ENV"
+          echo "Permanent mobile signing certificate verified."
       - uses: gradle/actions/setup-gradle@v4
       - name: Prepare runner disk and swap
         run: |
@@ -493,55 +505,63 @@ jobs:
           bash scripts/cinema_sources/provider_sdk/build_rust_archives.sh "$RUNNER_TEMP/branch-rust" --arm-only
           python3 native/usenet/scripts/fetch_prebuilts.py
           python3 native/usenet/scripts/check_prebuilts.py
-      - name: Verify previous release and set higher version
+      - name: Verify previous mobile release and set higher version
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH_ALLOW_SIGNING_MIGRATION: ${{ inputs.allow_signing_migration }}
         run: |
           set -euo pipefail
           previous="$RUNNER_TEMP/branch-previous"
           mkdir -p "$previous"
-          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[] | select(.tagName | startswith("branch-test-"))][0].tagName // empty')"
+          tag=""
+          while IFS= read -r candidate; do
+            [ -n "$candidate" ] || continue
+            if gh release view "$candidate" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '^Branch-Mobile-64bit(-Build-[0-9]+)?\.apk$' >/dev/null; then
+              tag="$candidate"
+              break
+            fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[] | select(.tagName | startswith("branch-test-") or startswith("branch-mobile-")) | .tagName')
           test -n "$tag"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'Branch-*.apk' --dir "$previous"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'Branch-Mobile-64bit*.apk' --dir "$previous"
           export BRANCH_PREVIOUS_TAG="$tag"
           python3 - <<'PY'
           import os, pathlib, re, subprocess
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          previous = temp / "branch-previous"
+          files = list((temp / "branch-previous").glob("Branch-Mobile-64bit*.apk"))
+          assert len(files) == 1, f"Expected one previous mobile APK, found {files}"
+          apk = files[0]
           tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
-          versions = []
-          previous_cert = None
-          for name, package in {
-              "Branch-TV-32bit.apk": "tv.branch.tv.debug",
-              "Branch-TV-64bit.apk": "tv.branch.tv.debug",
-              "Branch-Mobile-64bit.apk": "tv.branch.mobile.debug",
-          }.items():
-              apk = previous / name
-              meta = subprocess.check_output([str(tools/"aapt"), "dump", "badging", str(apk)], text=True)
-              assert f"package: name='{package}'" in meta, f"Unexpected previous package: {name}"
-              version = int(re.search(r"versionCode='(\d+)'", meta).group(1))
-              versions.append(version)
-              print(f"Previous {name}: versionCode={version}")
-              if name == os.environ["BRANCH_APK"]:
-                  cert = subprocess.check_output([str(tools/"apksigner"), "verify", "--print-certs", str(apk)], text=True)
-                  previous_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
+          meta = subprocess.check_output([str(tools/"aapt"), "dump", "badging", str(apk)], text=True)
+          assert "package: name='tv.branch.mobile.debug'" in meta
+          previous_version = int(re.search(r"versionCode='(\d+)'", meta).group(1))
+          cert = subprocess.check_output([str(tools/"apksigner"), "verify", "--print-certs", str(apk)], text=True)
+          previous_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
+          same = previous_cert == os.environ["BRANCH_SIGNER_SHA256"]
+          if not same:
+              # Once the permanent key is published, do not permit another
+              # rotation simply via a workflow button.
+              assert not os.environ["BRANCH_PREVIOUS_TAG"].startswith("branch-mobile-"), "Permanent mobile signing key changed; restore the original key."
+              assert os.environ["BRANCH_ALLOW_SIGNING_MIGRATION"].lower() == "true", "Old signer is different. Recover it or explicitly approve the one-time migration."
           gradle = temp / "branch-source/app/build.gradle.kts"
           source = gradle.read_text(encoding="utf-8")
           codes = re.findall(r"(?m)^ *versionCode\s*=\s*(\d+) *$", source)
-          assert len(codes) == 1, "Version code anchor changed"
-          next_code = max(int(codes[0]), *versions) + 1
+          assert len(codes) == 1
+          next_code = max(1092, int(codes[0]), previous_version) + 1
           assert next_code <= 2100000000
           source, n = re.subn(r"(?m)^( *versionCode\s*=\s*)\d+( *)$", lambda m: m[1]+str(next_code)+m[2], source)
           assert n == 1
-          source, n = re.subn(r'(?m)^( *versionName\s*=\s*")([^"]+)(")', lambda m: m[1]+m[2]+"-branch."+str(next_code)+m[3], source)
+          source, n = re.subn(r'(?m)^( *versionName\s*=\s*")([^"]+)(")', lambda m: m[1]+m[2]+"-branch.Build"+os.environ["GITHUB_RUN_NUMBER"]+"."+str(next_code)+m[3], source)
           assert n == 1
           gradle.write_text(source, encoding="utf-8")
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"BRANCH_VERSION_CODE={next_code}\nBRANCH_PREVIOUS_CERT={previous_cert}\nBRANCH_PREVIOUS_TAG={os.environ['BRANCH_PREVIOUS_TAG']}\n")
-          print(f"New versionCode={next_code}")
+          print(f"Previous versionCode={previous_version}, new versionCode={next_code}; same signer={same}")
           PY
           rm -rf "$previous"
-      - name: Compile and verify dedicated APK
+      - name: Compile and verify dedicated mobile APK
+        env:
+          BRANCH_MOBILE_KEYSTORE_PASSWORD: ${{ secrets.BRANCH_MOBILE_KEYSTORE_PASSWORD }}
+          BRANCH_MOBILE_KEY_ALIAS: ${{ secrets.BRANCH_MOBILE_KEY_ALIAS }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/branch-source"
@@ -567,11 +587,25 @@ jobs:
           badging = subprocess.check_output([os.environ["AAPT"], "dump", "badging", str(apk)], text=True)
           assert f"package: name='{package}'" in badging
           assert f"versionCode='{os.environ['BRANCH_VERSION_CODE']}'" in badging
-          cert = subprocess.check_output([os.environ["APKSIGNER"], "verify", "--verbose", "--print-certs", str(apk)], text=True)
-          fingerprint = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
-          same = fingerprint == os.environ["BRANCH_PREVIOUS_CERT"]
           dest = out / name
-          shutil.copy2(apk, dest)
+          keystore = pathlib.Path(os.environ["RUNNER_TEMP"]) / "branch-mobile-signing.keystore"
+          subprocess.run([
+              os.environ["APKSIGNER"], "sign", "--ks", str(keystore),
+              "--ks-key-alias", os.environ.get("BRANCH_MOBILE_KEY_ALIAS") or "branch-mobile",
+              "--ks-pass", "env:BRANCH_MOBILE_KEYSTORE_PASSWORD",
+              "--key-pass", "env:BRANCH_MOBILE_KEYSTORE_PASSWORD",
+              "--out", str(dest), str(apk)
+          ], check=True)
+          cert = subprocess.check_output([os.environ["APKSIGNER"], "verify", "--verbose", "--print-certs", str(dest)], text=True)
+          fingerprint = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]+)", cert).group(1).lower()
+          assert fingerprint == os.environ["BRANCH_SIGNER_SHA256"], "Wrong APK signing key"
+          same = fingerprint == os.environ["BRANCH_PREVIOUS_CERT"]
+          # Re-check the signed output, not just the temporary debug APK.
+          signed_badging = subprocess.check_output([os.environ["AAPT"], "dump", "badging", str(dest)], text=True)
+          assert f"package: name='{package}'" in signed_badging
+          assert f"versionCode='{os.environ['BRANCH_VERSION_CODE']}'" in signed_badging
+          with zipfile.ZipFile(dest) as z:
+              assert {p.split("/")[1] for p in z.namelist() if p.startswith("lib/") and p.endswith(".so") and len(p.split("/")) > 2} == {abi}
           alignment = subprocess.run([os.environ["ZIPALIGN"], "-c", "-P", "16", "4", str(dest)], capture_output=True, text=True)
           with (out / f"verification-{name}.txt").open("w", encoding="utf-8") as f:
               f.write(f"{name}\nPackage: {package}\nABI: {abi}\nversionCode: {os.environ['BRANCH_VERSION_CODE']}\nAPK signature verified\nPrevious release: {os.environ['BRANCH_PREVIOUS_TAG']}\nSigner matches previous APK: {'YES' if same else 'NO - migration required'}\nZIP 16 KB alignment: {'PASS' if alignment.returncode == 0 else 'REVIEW REQUIRED'}\n")
@@ -580,6 +614,9 @@ jobs:
           PY
           cd "$BRANCH_OUTPUT"
           sha256sum "$BRANCH_APK" > "$BRANCH_APK.sha256"
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/branch-mobile-signing.keystore"
       - name: Runner diagnostics on failure
         if: failure()
         run: |
@@ -612,23 +649,19 @@ jobs:
         run: |
           set -euo pipefail
           cd release
-          for apk in Branch-TV-32bit.apk Branch-TV-64bit.apk Branch-Mobile-64bit.apk; do
-            test -f "$apk" && test -f "$apk.sha256" && test -f "verification-$apk.txt"
-            sha256sum -c "$apk.sha256"
-          done
-          test "$(grep -h '^versionCode:' verification-*.txt | sort -u | wc -l)" -eq 1
-          cat Branch-TV-32bit.apk.sha256 Branch-TV-64bit.apk.sha256 Branch-Mobile-64bit.apk.sha256 > SHA256SUMS
-          cat verification-*.txt > verification.txt
-          tag="branch-test-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          cat > notes.md <<'EOF'
-          Branch dedicated APK test release — made by Dhananjay.
+          apk="Branch-Mobile-64bit-Build-${GITHUB_RUN_NUMBER}.apk"
+          test -f "$apk" && test -f "$apk.sha256" && test -f "verification-$apk.txt"
+          sha256sum -c "$apk.sha256"
+          cp "$apk.sha256" SHA256SUMS
+          cp "verification-$apk.txt" verification.txt
+          tag="branch-mobile-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          cat > notes.md <<EOF
+          Branch Mobile build ${GITHUB_RUN_NUMBER} (ARM64) — made by Dhananjay.
 
-          - Branch-TV-32bit.apk: armeabi-v7a, TV mode
-          - Branch-TV-64bit.apk: arm64-v8a, TV mode
-          - Branch-Mobile-64bit.apk: arm64-v8a, mobile mode
+          This release contains only the mobile APK. Existing TV releases remain unchanged.
 
-          Test-signed APKs, not production release signing. Dedicated onboarding defaults and source Help references are included. FR-Badges Minimal Lite (220 active filters) is seeded once without replacing existing imports. Badge graphics load on demand. Mobile uses browser-based authorization rather than displaying a QR graphic; TV retains QR login. Direct email/password depends on server capabilities. Real-device testing, complete provider compatibility and 16 KB native library compatibility remain separate verification tasks. Manual login depends on the account backend's advertised capabilities. A different test signing certificate may require uninstalling the previous test build.
+          Package ID remains tv.branch.mobile.debug. Version code increases on each release. The APK is signed with the permanent mobile signing certificate and checked against its predecessor. If verification.txt shows a one-time migration, preserve your data before changing the installed app. After the first permanent-key build, mismatched signers block future releases.
 
-          Each APK is built independently; release requires all three verified artifacts with matching version codes. Signer continuity is recorded in verification.txt; a mismatch requires a separate signing migration. Verification and SHA-256 checksums included. Source: this repository and the pinned upstream source and patches described by the build workflow.
+          FR-Badges, existing engine and mobile touch fixes retained. Browser-based login remains; direct email/password depends on the configured server. Physical-device testing is separate from compilation and signing verification.
           EOF
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Branch — TV 32-bit, TV 64-bit, Mobile 64-bit (Test)" --notes-file notes.md --prerelease Branch-TV-32bit.apk Branch-TV-64bit.apk Branch-Mobile-64bit.apk SHA256SUMS verification.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Branch Mobile Build ${GITHUB_RUN_NUMBER}" --notes-file notes.md --prerelease "$apk" SHA256SUMS verification.txt
