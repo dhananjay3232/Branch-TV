@@ -752,7 +752,37 @@ jobs:
         run: |
           set -euo pipefail
           # Diagnostic version only. No published update or claim of signing compatibility.
-          bash ./gradlew :androidApp:assembleFullDebug -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=2 --stacktrace
+          # The upstream Gradle/Kotlin heaps (12 GiB + 8 GiB) are workstation settings.
+          # Bound the CI build to available memory and avoid competing Kotlin/Gradle JVMs.
+          free -m
+          df -h .
+          ram_mib="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
+          if [ -r /sys/fs/cgroup/memory.max ]; then
+            limit="$(cat /sys/fs/cgroup/memory.max)"
+            if [[ "$limit" =~ ^[0-9]+$ ]]; then
+              limit_mib="$((limit / 1024 / 1024))"
+              if [ "$limit_mib" -lt "$ram_mib" ]; then ram_mib="$limit_mib"; fi
+            fi
+          fi
+          heap_mib="$((ram_mib - 2560))"
+          if [ "$heap_mib" -gt 6144 ]; then heap_mib=6144; fi
+          if [ "$heap_mib" -lt 3072 ]; then
+            echo "::error::Runner memory is insufficient for the bounded Android build: ${ram_mib} MiB"
+            exit 1
+          fi
+          sed -i -E '/^(org\.gradle\.jvmargs|kotlin\.daemon\.jvmargs|kotlin\.native\.jvmArgs|kotlin\.compiler\.execution\.strategy|org\.gradle\.workers\.max|org\.gradle\.parallel)=/d' gradle.properties
+          printf '\norg.gradle.jvmargs=-Xmx%sm -Xms256m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx1024m\nkotlin.native.jvmArgs=-Xmx2048m\nkotlin.compiler.execution.strategy=in-process\norg.gradle.workers.max=1\norg.gradle.parallel=false\n' "$heap_mib" >> gradle.properties
+          echo "Bounded build: RAM=${ram_mib} MiB; JVM heap=${heap_mib} MiB; one worker"
+          (
+            while sleep 45; do
+              date -u
+              free -m
+              if [ -r /sys/fs/cgroup/memory.events ]; then cat /sys/fs/cgroup/memory.events; fi
+            done
+          ) &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
+          bash ./gradlew :androidApp:assembleFullDebug -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=1 --no-parallel --no-daemon --stacktrace
           python3 - <<'PY'
           import os, pathlib, shutil, subprocess, zipfile
           files=list(pathlib.Path('androidApp/build/outputs/apk/full/debug').rglob('*.apk'))
