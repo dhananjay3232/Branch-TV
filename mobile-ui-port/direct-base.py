@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage Branch's real Android engine in the pinned original mobile app.
 No TV activity or skin is copied. This is source integration, not a completed release.
+Mobile-only compilation requested: verify the nine logos and offline video splash.
 """
 from pathlib import Path
 import argparse, hashlib, json, shutil, zipfile
