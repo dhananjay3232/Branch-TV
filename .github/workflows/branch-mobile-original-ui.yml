@@ -760,6 +760,7 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 "$base/badges-minimal.json" -o "$RUNNER_TEMP/badges-minimal.json"
           curl --fail --silent --show-error --location --retry 3 "$base/LICENSE" -o "$RUNNER_TEMP/FR-Badges-LICENSE.txt"
           python3 mobile-ui-port/direct-base.py --branch-source "$RUNNER_TEMP/branch-source" --mobile-source mobile-base --rust-static-root "$RUNNER_TEMP/branch-rust" --badges "$RUNNER_TEMP/badges-minimal.json" --badges-license "$RUNNER_TEMP/FR-Badges-LICENSE.txt"
+          printf '\ncompose.resources {\n    packageOfResClass = "nuvio.composeapp.generated.resources"\n}\n' >> mobile-base/composeApp/build.gradle.kts
       - name: Compile mobile application for diagnostics only
         working-directory: mobile-base
         run: |
