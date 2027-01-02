@@ -29,12 +29,13 @@ jobs:
     name: Audit original mobile UI source
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: luqmanfadlli/NuvioMobile-Enhanced
-          ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
-          path: reference
-          persist-credentials: false
+      - name: Checkout original mobile UI reference without broken submodule traversal
+        run: |
+          set -euo pipefail
+          git init reference
+          git -C reference remote add origin https://github.com/luqmanfadlli/NuvioMobile-Enhanced.git
+          git -C reference fetch --depth=1 --no-recurse-submodules origin cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          git -C reference checkout --detach FETCH_HEAD
       - name: Verify reference license and inventory screen sources
         run: |
           set -euo pipefail
@@ -106,12 +107,13 @@ jobs:
           set -euo pipefail
           test -s mobile-ui-port/apply.py || { echo "::error::Original mobile UI port code is not integrated yet. Run audit mode until the actual adapter is implemented."; exit 1; }
           test -s mobile-ui-port/port-manifest.json || { echo "::error::Missing original UI screen mapping."; exit 1; }
-      - uses: actions/checkout@v7
-        with:
-          repository: luqmanfadlli/NuvioMobile-Enhanced
-          ref: cb565881e59ea8b144bb4e5a9be34c2659dc8167
-          path: reference
-          persist-credentials: false
+      - name: Checkout original mobile UI reference without broken submodule traversal
+        run: |
+          set -euo pipefail
+          git init reference
+          git -C reference remote add origin https://github.com/luqmanfadlli/NuvioMobile-Enhanced.git
+          git -C reference fetch --depth=1 --no-recurse-submodules origin cb565881e59ea8b144bb4e5a9be34c2659dc8167
+          git -C reference checkout --detach FETCH_HEAD
       - uses: actions/download-artifact@v8
         with:
           name: Branch-Mobile-Original-UI-Reference-Audit
