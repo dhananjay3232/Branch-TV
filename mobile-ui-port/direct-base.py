@@ -2145,6 +2145,9 @@ def integrate_genesis_scheduler(m):
 
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Shared provider admission control. Existing sessions own result caching and cancellation.
  * No independent background service, credentials, or network client is introduced.
@@ -2157,29 +2160,75 @@ internal class GenesisProviderScheduler(maxConcurrent: Int) {
 internal object BranchGenesisScheduler {
     // Shared across current, next-episode and player source searches.
     private val providers = GenesisProviderScheduler(maxConcurrent = 6)
-    suspend fun <T> execute(block: suspend () -> T): T = providers.execute(block)
+    suspend fun <T : Any> execute(
+        failure: (String) -> T,
+        timeoutMs: Long = 30_000L,
+        block: suspend () -> T,
+    ): T = providers.execute {
+        // Queue time and plugin pause time do not spend the execution budget.
+        try {
+            withTimeoutOrNull(timeoutMs) { block() } ?: failure("Source timed out")
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            failure("Source unavailable")
+        }
+    }
 }
 ''',encoding='utf-8')
     sessions=common/'StreamSearchSessions.kt'
-    change(sessions,'    targets.streamAddons.forEach { addon ->\n        launch {\n            val url = buildAddonResourceUrl(','''    targets.streamAddons.forEach { addon ->
-        launch {
-            BranchGenesisScheduler.execute {
+    change(sessions,'            val url = buildAddonResourceUrl(','''            val result = BranchGenesisScheduler.execute(
+                failure = { reason ->
+                    AddonStreamGroup(addon.addonName, addon.addonId, emptyList(), isLoading = false, error = reason)
+                },
+            ) {
             val url = buildAddonResourceUrl(''')
-    change(sessions,'            onCompletion(StreamLoadCompletion.Addon(group.withDebridAvailability()))\n        }','''            onCompletion(StreamLoadCompletion.Addon(group.withDebridAvailability()))
+    change(sessions,'            log.d { "Fetching streams from: $url" }','            log.d { "Fetching streams from enabled add-on" }')
+    change(sessions,'            onCompletion(StreamLoadCompletion.Addon(group.withDebridAvailability()))','''            group.withDebridAvailability()
             }
-        }''')
+            onCompletion(StreamLoadCompletion.Addon(result))''')
     change(sessions,'        launch { onCompletion(StreamLoadCompletion.Addon(source.load())) }','''        launch {
-            BranchGenesisScheduler.execute { onCompletion(StreamLoadCompletion.Addon(source.load())) }
+            val result = BranchGenesisScheduler.execute(
+                failure = { reason -> source.loadingGroup().copy(isLoading = false, error = reason) },
+            ) { source.load() }
+            onCompletion(StreamLoadCompletion.Addon(result))
         }''')
-    # Keep the existing per-plugin slots and pause policy. Only hold the shared
-    # permit while executing, never while a plugin search is parked for playback.
-    change(sessions,'                    PluginRepository.executeScraper(\n','''                    BranchGenesisScheduler.execute {
-                    PluginRepository.executeScraper(
-''')
+    change(sessions,'                    PluginRepository.executeScraper(','''                    BranchGenesisScheduler.execute(
+                        failure = { reason ->
+                            StreamLoadCompletion.PluginScraper(
+                                addonId = providerGroup.addonId, streams = emptyList(), error = reason,
+                            )
+                        },
+                    ) {
+                    PluginRepository.executeScraper(''')
     change(sessions,'                    )\n                }\n                onCompletion(completion)','''                    )
                     }
                 }
                 onCompletion(completion)''')
+    change(sessions,'        launch { source.search().collect { group -> onCompletion(StreamLoadCompletion.Addon(group)) } }','''        launch {
+            var latest = source.loadingGroup()
+            val failure = BranchGenesisScheduler.execute<String>(
+                failure = { it }, timeoutMs = 60_000L,
+            ) {
+                source.search().collect { group ->
+                    latest = group
+                    onCompletion(StreamLoadCompletion.Addon(group))
+                }
+                ""
+            }
+            if (failure.isNotEmpty()) {
+                onCompletion(StreamLoadCompletion.Addon(latest.copy(isLoading = false, error = failure)))
+            }
+        }''')
+    change(sessions,'            val reusable = hasResults && !session.abandoned','''            val failed = session.progress.value.completions.any { result ->
+                when (result) {
+                    is StreamLoadCompletion.Addon -> result.group.error != null
+                    is StreamLoadCompletion.PluginScraper -> result.error != null
+                }
+            }
+            val reusable = hasResults && !session.abandoned && !failed''')
+    change(common/'StreamsRepository.kt', '            activeRequestKey == requestKey &&',
+           '''            currentState.groups.none { it.error != null } &&
+            activeRequestKey == requestKey &&''')
     # A previous provider remains available for resume/ranking, but does not hide
     # other sources when opening the existing Stream Selection screen.
     screen=common/'StreamsScreen.kt'
@@ -2221,6 +2270,24 @@ import kotlin.test.assertFailsWith
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class GenesisProviderSchedulerTest {
+    @Test fun isolatesTimeoutAndFailure() = runTest {
+        val timeout = BranchGenesisScheduler.execute<String>({ it }, 10L) { awaitCancellation() }
+        assertEquals("Source timed out", timeout)
+        val failed = BranchGenesisScheduler.execute<String>({ it }) { error("private URL") }
+        assertEquals("Source unavailable", failed)
+        assertEquals("ok", BranchGenesisScheduler.execute({ it }) { "ok" })
+    }
+
+    @Test fun parentCancellationDoesNotPublishFailure() = runTest {
+        var failed = false
+        val work = launch {
+            BranchGenesisScheduler.execute<String>({ failed = true; it }) { awaitCancellation() }
+        }
+        runCurrent()
+        work.cancelAndJoin()
+        assertEquals(false, failed)
+    }
+
     @Test fun boundsAndCompletesAllQueuedJobs() = runTest {
         val scheduler = GenesisProviderScheduler(2)
         val release = CompletableDeferred<Unit>()
@@ -2281,6 +2348,17 @@ internal object BranchGenesisSources {
             group.addonId == "embedded" -> "Embedded"
             else -> "Other"
         }
+
+    fun sourceLabel(stream: StreamItem): String =
+        stream.sourceName?.trim()?.takeIf { it.isNotEmpty() } ?: stream.addonName
+
+    fun bySource(state: StreamsUiState, label: String?): StreamsUiState {
+        if (label == null) return state
+        val groups = state.groups.map { group ->
+            group.copy(streams = group.streams.filter { sourceLabel(it) == label })
+        }
+        return state.copy(groups = groups)
+    }
 
     fun counts(state: StreamsUiState): Map<String, Int> {
         val result = linkedMapOf<String, Int>()
@@ -2379,15 +2457,88 @@ internal object BranchGenesisSources {
                         groups = scoped.groups,''')
     change(screen,'                        selectedFilter = uiState.selectedFilter,',
            '                        selectedFilter = scoped.selectedFilter,')
+    change(screen,'                    val smartSettings by SmartStreamSettingsRepository.state.collectAsStateWithLifecycle()',
+           '''                    var chosenSource by remember(uiState.requestToken, activeApp, scoped.selectedFilter) {
+                        mutableStateOf<String?>(null)
+                    }
+                    val sourceNames = remember(scoped.groups, scoped.selectedFilter) {
+                        if (scoped.selectedFilter == null) emptyList<String>()
+                        else scoped.filteredGroups.flatMap { group ->
+                            group.streams.map { BranchGenesisSources.sourceLabel(it) }
+                        }.distinct().sorted()
+                    }
+                    val selectedSource = chosenSource?.takeIf { it in sourceNames }
+                    if (sourceNames.size > 1) {
+                        androidx.compose.foundation.lazy.LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(count = sourceNames.size + 1) { index ->
+                                val name = sourceNames.getOrNull(index - 1)
+                                androidx.compose.material3.FilterChip(
+                                    selected = selectedSource == name,
+                                    onClick = { chosenSource = name },
+                                    label = { Text(name ?: "All sources", maxLines = 1) },
+                                )
+                            }
+                        }
+                    }
+                    val selectedSources = remember(scoped, selectedSource) {
+                        BranchGenesisSources.bySource(scoped, selectedSource)
+                    }
+                    val smartSettings by SmartStreamSettingsRepository.state.collectAsStateWithLifecycle()''')
+    # Show provenance only inside the mobile picker. Other StreamCard callers retain their layout.
+    card=root/'StreamCard.kt'
+    change(card,'        Column(modifier = Modifier.weight(1f)) {','''        Column(modifier = Modifier.weight(1f)) {
+            val origins = LocalBranchOrigins.current
+            if (origins != null) {
+                val path = listOfNotNull(origins[stream.addonId], stream.addonName, stream.sourceName)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && !it.contains("://") && !it.contains('?') }
+                    .distinctBy { it.lowercase() }
+                    .joinToString(" › ")
+                if (path.isNotEmpty()) {
+                    Text(
+                        text = path,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }''')
+    with card.open('a',encoding='utf-8') as out:
+        out.write('''
+
+internal val LocalBranchOrigins =
+    androidx.compose.runtime.compositionLocalOf<Map<String, String>?> { null }
+''')
+    s=screen.read_text(encoding='utf-8')
+    start=s.index('                    StreamList(\n                        uiState = smartStreams')
+    end=s.index('\n                    )',start)+len('\n                    )')
+    block=s[start:end]
+    change(screen,block,'''                    androidx.compose.runtime.CompositionLocalProvider(
+                        LocalBranchOrigins provides selectedSources.branchOrigins,
+                    ) {
+'''+'\n'.join('    '+line for line in block.splitlines())+'\n                    }')
     for prefix in ('listState = ', 'val listUiState = '):
         change(screen,prefix+'rememberStreamSearchResult(uiState, searchQuery, showSearchField)',
-               prefix+'rememberStreamSearchResult(scoped, searchQuery, showSearchField)')
+               prefix+'rememberStreamSearchResult(selectedSources, searchQuery, showSearchField)')
     tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
     (tests/'BranchGenesisSourcesTest.kt').write_text('''package com.nuvio.app.features.streams
 
 import kotlin.test.*
 
 class BranchGenesisSourcesTest {
+    @Test fun serverSelectionKeepsProviderAndOriginalStreams() {
+        val first = StreamItem(addonId = "a", addonName = "Plugin", sourceName = "Server A")
+        val second = first.copy(sourceName = "Server B")
+        val state = StreamsUiState(groups = listOf(AddonStreamGroup("Plugin", "a", listOf(first, second))))
+        assertEquals(listOf(second), BranchGenesisSources.bySource(state, "Server B").allStreams)
+        assertSame(state, BranchGenesisSources.bySource(state, null))
+        assertEquals(2, state.allStreams.size)
+    }
+
     @Test fun publicTitlesOnly() {
         assertTrue(BranchGenesisSources.expandEmbedded("tt0123456:1:3", false))
         assertFalse(BranchGenesisSources.expandEmbedded("tt0123456", true))
