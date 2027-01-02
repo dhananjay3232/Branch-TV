@@ -2352,6 +2352,9 @@ internal object BranchGenesisSources {
     fun sourceLabel(stream: StreamItem): String =
         stream.sourceName?.trim()?.takeIf { it.isNotEmpty() } ?: stream.addonName
 
+    fun sourceNames(state: StreamsUiState): List<String> =
+        state.allStreams.map(::sourceLabel).distinct().sorted()
+
     fun bySource(state: StreamsUiState, label: String?): StreamsUiState {
         if (label == null) return state
         val groups = state.groups.map { group ->
@@ -2462,10 +2465,7 @@ internal object BranchGenesisSources {
                         mutableStateOf<String?>(null)
                     }
                     val sourceNames = remember(scoped.groups, scoped.selectedFilter) {
-                        if (scoped.selectedFilter == null) emptyList<String>()
-                        else scoped.filteredGroups.flatMap { group ->
-                            group.streams.map { BranchGenesisSources.sourceLabel(it) }
-                        }.distinct().sorted()
+                        BranchGenesisSources.sourceNames(scoped)
                     }
                     val selectedSource = chosenSource?.takeIf { it in sourceNames }
                     if (sourceNames.size > 1) {
@@ -2530,6 +2530,19 @@ internal val LocalBranchOrigins =
 import kotlin.test.*
 
 class BranchGenesisSourcesTest {
+    @Test fun siteChoicesWorkWithAllAppsAndWithProviderFilters() {
+        val a = StreamItem(addonId = "a", addonName = "Plugin A", sourceName = "Site A")
+        val b = StreamItem(addonId = "b", addonName = "Plugin B", sourceName = "Site B")
+        val state = StreamsUiState(
+            groups = listOf(AddonStreamGroup("Plugin A", "a", listOf(a)), AddonStreamGroup("Plugin B", "b", listOf(b))),
+            branchOrigins = mapOf("a" to "Nuvio", "b" to "Stremio"),
+        )
+        assertEquals(listOf("Site A", "Site B"), BranchGenesisSources.sourceNames(state))
+        assertEquals(listOf("Site A"), BranchGenesisSources.sourceNames(state.copy(selectedFilter = "a")))
+        assertEquals(listOf("Site B"), BranchGenesisSources.sourceNames(BranchGenesisSources.select(state, "Stremio")))
+        assertEquals(listOf(b), BranchGenesisSources.bySource(state, "Site B").allStreams)
+    }
+
     @Test fun serverSelectionKeepsProviderAndOriginalStreams() {
         val first = StreamItem(addonId = "a", addonName = "Plugin", sourceName = "Server A")
         val second = first.copy(sourceName = "Server B")
