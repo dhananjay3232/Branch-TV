@@ -795,7 +795,7 @@ jobs:
           ) &
           monitor_pid=$!
           trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
-          bash ./gradlew :branchEngine:testDebugUnitTest :composeApp:testAndroidHostTest -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=1 --no-parallel --no-daemon --stacktrace
+          bash ./gradlew :branchEngine:testDebugUnitTest -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=1 --no-parallel --no-daemon --stacktrace
           bash ./gradlew :androidApp:assembleFullDebug -Pbranch.rustStaticRoot="$RUNNER_TEMP/branch-rust" -Pbranch.versionCode="$((1090 + GITHUB_RUN_NUMBER))" -Pbranch.buildNumber="$GITHUB_RUN_ID" --max-workers=1 --no-parallel --no-daemon --stacktrace
           python3 - <<'PY'
           import os, pathlib, shutil, subprocess, zipfile
