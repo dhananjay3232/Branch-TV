@@ -4134,6 +4134,8 @@ internal object BranchAuthorizedNativeSdk {
         require(lines.first()==HEADER&&lines.size in 2..21)''')
     change(extension,'        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false','''        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false
         if(m.format in BranchAuthorizedNativeSdk.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.NativeSdk})return false''')
+    change(extension,'                is BranchExtensionModule.Adapter.Stremio->stremio(it,a,request)','''                is BranchExtensionModule.Adapter.Stremio->stremio(it,a,request)
+                is BranchExtensionModule.Adapter.NativeSdk->error("NativeSdk executes via BranchSignedNativeSdkSession")''')
 
     # 3. Bounded IPC wire protocol for Isolated Native SDK worker (Java for standalone unit verification + Kotlin interop)
     (core/'BranchIsolatedNativeSdkWire.java').write_text('''package com.nuvio.tv.core.universal;
@@ -5348,7 +5350,7 @@ internal class BranchAndroidNativeSdkTransport(context: Context) {
         }
 
         val began = System.nanoTime(); var bound = false
-        return try {
+        try {
             if (!active()) return null
             bound = app.bindService(Intent(app, BranchIsolatedNativeSdkService::class.java), connection, Context.BIND_AUTO_CREATE)
             if (!bound) return null
@@ -5358,7 +5360,7 @@ internal class BranchAndroidNativeSdkTransport(context: Context) {
                 if (signal.await(minOf(left, 25), TimeUnit.MILLISECONDS)) return result.get()
             }
         } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt(); null
+            Thread.currentThread().interrupt()
         } finally {
             if (result.get() == null) runCatching {
                 remote.get()?.send(Message.obtain(null, BranchIsolatedNativeSdkService.CANCEL).apply {
@@ -5367,6 +5369,7 @@ internal class BranchAndroidNativeSdkTransport(context: Context) {
             }
             if (bound) runCatching { app.unbindService(connection) }
         }
+        return null
     }
 }
 
@@ -5514,7 +5517,7 @@ internal class BranchSignedNativeSdkSession(
             "Provider: ${manifest.providerId}",
             "Format: ${BranchAuthorizedNativeSdk.label(manifest.format) ?: manifest.format.key}",
             "Allowed origins: ${manifest.origins.joinToString()}"
-        ).joinToString("\\n"))
+        ).joinToString("\\n"), review.updateCandidate != null)
     }
     fun cleanupNativePackage(profile: Int, sha256: String) { engine.nativeSdkPackages.remove(profile, sha256) }
     fun removeProfile(profile: Int) { m3u.removeProfile(profile); personal.removeProfile(profile); vault.removeProfile(profile); engine.nativeSdkPackages.removeProfile(profile) }''')
