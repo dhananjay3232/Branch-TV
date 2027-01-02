@@ -3460,6 +3460,262 @@ class BranchPlaybackRecoveryTest {
 ''',encoding='utf-8')
 
 
+def integrate_genesis_network(m):
+    app=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    streams=app/'features/streams'
+    player=app/'features/player'
+    # Reuse existing device, metered-transport and playback state. No polling service or extra requests.
+    (streams/'BranchNetworkBudget.kt').write_text('''package com.nuvio.app.features.streams
+
+import com.nuvio.app.core.memory.PlaybackActivity
+import com.nuvio.app.core.network.NetworkCondition
+import com.nuvio.app.core.network.NetworkStatusRepository
+import com.nuvio.app.features.downloads.DownloadNetworkGuard
+import com.nuvio.app.features.player.PlaybackMemoryInfo
+
+internal object BranchNetworkBudget {
+    val memoryMb: Int by lazy { runCatching { PlaybackMemoryInfo.deviceMemoryMb() }.getOrDefault(4096) }
+
+    fun providerConcurrency(memoryMb: Int, saveData: Boolean, playing: Boolean, offline: Boolean): Int {
+        val deviceLimit = when {
+            memoryMb < SmartDeviceProfile.LOW_MEMORY_MB -> 2
+            memoryMb < SmartDeviceProfile.AMPLE_MEMORY_MB -> 4
+            else -> 6
+        }
+        return minOf(deviceLimit, if (saveData) 2 else 6, if (playing) 2 else 6, if (offline) 1 else 6)
+    }
+
+    fun saveData(): Boolean = !DownloadNetworkGuard.transportState.value &&
+        SmartStreamSettingsRepository.state.value.mobileData == SmartMobileData.SAVE_DATA
+
+    fun providerLimit(): Int = providerConcurrency(
+        memoryMb, saveData(), PlaybackActivity.isActive,
+        NetworkStatusRepository.uiState.value.condition == NetworkCondition.NoInternet,
+    )
+
+    fun cacheSessionLimit(memoryMb: Int): Int = when {
+        memoryMb < SmartDeviceProfile.LOW_MEMORY_MB -> 4
+        memoryMb < SmartDeviceProfile.AMPLE_MEMORY_MB -> 8
+        else -> 12
+    }
+
+    fun qualityCacheLimit(memoryMb: Int): Int = when {
+        memoryMb < SmartDeviceProfile.LOW_MEMORY_MB -> 600
+        memoryMb < SmartDeviceProfile.AMPLE_MEMORY_MB -> 1500
+        else -> 3000
+    }
+
+    fun qualityHeightLimit(): Int? =
+        if (saveData() || memoryMb < SmartDeviceProfile.LOW_MEMORY_MB ||
+            SmartStreamSettingsRepository.state.value.resolutionLimit == SmartResolutionLimit.P1080) 1080 else null
+}
+''',encoding='utf-8')
+    scheduler=streams/'BranchGenesisScheduler.kt'
+    change(scheduler,'''import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit''','''import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock''')
+    change(scheduler,'''internal class GenesisProviderScheduler(maxConcurrent: Int) {
+    private val permits = Semaphore(maxConcurrent)
+    suspend fun <T> execute(block: suspend () -> T): T = permits.withPermit { block() }
+}''','''internal class GenesisProviderScheduler(
+    private val maxConcurrent: Int,
+    private val currentLimit: () -> Int = { maxConcurrent },
+) {
+    init { require(maxConcurrent > 0) }
+    private val active = MutableStateFlow(0)
+    // Only the head of the queue listens for free capacity; waiting providers do not all wake.
+    private val admission = Mutex()
+    private fun limit() = currentLimit().coerceIn(1, maxConcurrent)
+
+    suspend fun <T> execute(block: suspend () -> T): T {
+        admission.withLock {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = active.value
+                if (count < limit()) {
+                    if (active.compareAndSet(count, count + 1)) break
+                } else {
+                    // A lower budget never cancels in-flight work; new work waits for capacity.
+                    active.first { it < limit() }
+                }
+            }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            return block()
+        } finally {
+            active.update { it - 1 }
+        }
+    }
+}''')
+    change(scheduler,'    private val providers = GenesisProviderScheduler(maxConcurrent = 6)',
+        '    private val providers = GenesisProviderScheduler(maxConcurrent = 6, currentLimit = BranchNetworkBudget::providerLimit)')
+    sessions=streams/'StreamSearchSessions.kt'
+    change(sessions,'    private const val MAX_SESSIONS = 12\n','')
+    change(sessions,'                    if (key !in recent && session.idleSinceMs != null) {','                    if (key !in recent && session.idleSinceMs != null && session.progress.subscriptionCount.value == 0) {')
+    change(sessions,'''                    log.d { "Joining source search for ${key.type} ${key.videoId}" }
+                    return@withLock existing''','''                    // Reuse updates recency, but not the original TTL of potentially expiring links.
+                    sessions.remove(key)
+                    sessions[key] = existing
+                    log.d { "Joining source search for ${key.type} ${key.videoId}" }
+                    return@withLock existing''')
+    change(sessions,'            if (reusable) session.completedAtMs = epochMs() else sessions.remove(key)',
+        '            if (reusable) session.completedAtMs = epochMs() else sessions.remove(key)\n            trimLocked()')
+    change(sessions,'            if (now - idleSince >= COMPLETED_TTL_MS) {','            if (now - idleSince >= COMPLETED_TTL_MS && session.progress.subscriptionCount.value == 0) {')
+    change(sessions,'''        while (sessions.size > MAX_SESSIONS) {
+            val oldest = sessions.entries.iterator()
+            if (!oldest.hasNext()) return
+            val session = oldest.next().value
+            oldest.remove()
+            session.cancel()
+        }''','''        val maxSessions = BranchNetworkBudget.cacheSessionLimit(BranchNetworkBudget.memoryMb)
+        while (sessions.size > maxSessions) {
+            // The cap is soft while searches have viewers. Never cancel an active search to shrink a cache.
+            val oldest = sessions.entries.firstOrNull { (_, session) ->
+                session !== latestSession && session.idleSinceMs != null &&
+                    session.progress.subscriptionCount.value == 0
+            } ?: return
+            val session = oldest.value
+            sessions.remove(oldest.key)
+            session.cancel()
+        }''')
+    quality=streams/'SmartStreamQuality.kt'
+    change(quality,'    private const val CACHE_LIMIT = 3000','    private val cacheLimit by lazy { BranchNetworkBudget.qualityCacheLimit(BranchNetworkBudget.memoryMb) }')
+    change(quality,'            if (cache.size >= CACHE_LIMIT) cache.remove(cache.keys.first())',
+        '            while (cache.size >= cacheLimit) cache.remove(cache.keys.first())')
+    change(quality,'    private fun cacheKey(stream: StreamItem): String = buildString {','    fun clearCache() { synchronized(cacheLock) { cache.clear() } }\n\n    private fun cacheKey(stream: StreamItem): String = buildString {')
+    memory=app/'core/memory/AppMemoryRelief.kt'
+    change(memory,'import com.nuvio.app.features.streams.StreamSearchSessions','import com.nuvio.app.features.streams.StreamSearchSessions\nimport com.nuvio.app.features.streams.SmartStreamQuality')
+    change(memory,'        StreamSearchSessions.releaseIdleSessions()\n        platformRelease?.invoke()','        StreamSearchSessions.releaseIdleSessions()\n        SmartStreamQuality.clearCache()\n        platformRelease?.invoke()')
+    # The network might have changed between ranking and the retry. Do not automatically open
+    # a known 4K direct stream on a metered save-data connection.
+    recovery=player/'BranchPlaybackRecovery.kt'
+    change(recovery,'import com.nuvio.app.features.streams.StreamItem','''import com.nuvio.app.features.streams.StreamItem
+import com.nuvio.app.features.streams.BranchNetworkBudget
+import com.nuvio.app.features.streams.SmartStreamQuality''')
+    change(recovery,'    val remaining = branchDirectRecoveryCandidates(activeSourceUrl, branchRecoveryCandidates)','''    val remaining = branchDirectRecoveryCandidates(activeSourceUrl, branchRecoveryCandidates).filter {
+        !BranchNetworkBudget.saveData() || (SmartStreamQuality.cached(it).resolution?.lines ?: 0) <= 1080
+    }''')
+    # HLS Auto defaults honor the same budget while keeping all manual variants available.
+    selector=player/'PlayerQualitySelector.kt'
+    change(selector,'import co.touchlab.kermit.Logger','import co.touchlab.kermit.Logger\nimport com.nuvio.app.features.streams.BranchNetworkBudget')
+    change(selector,'''        val recommended = chooseRecommendedVariant(variants)''','''        val recommended = chooseBranchRecommendedVariant(
+            variants, BranchNetworkBudget.qualityHeightLimit(),
+            if (BranchNetworkBudget.saveData()) 6_000_000L else null,
+        )''')
+    change(selector,'''    private fun chooseRecommendedVariant(variants: List<PlayerQualityVariant>): PlayerQualityVariant? {
+        val compatible = variants.filter { it.isLikelyHardwareDecodable }
+        val pool = compatible.ifEmpty { variants }
+        return pool.maxWithOrNull(compareBy<PlayerQualityVariant> { it.sortHeight }.thenBy { it.bandwidth ?: 0L })
+    }
+}''','''}
+
+internal fun chooseBranchRecommendedVariant(
+    variants: List<PlayerQualityVariant>,
+    maxHeight: Int?,
+    maxBandwidth: Long?,
+): PlayerQualityVariant? {
+    val compatible = variants.filter { it.isLikelyHardwareDecodable }
+    val pool = compatible.ifEmpty { variants }
+    if (pool.isEmpty()) return null
+    val known = pool.filter { it.sortHeight > 0 }
+    val withinHeight = if (maxHeight == null) pool else known.filter { it.sortHeight <= maxHeight }
+    if (withinHeight.isEmpty()) {
+        // A source with only high-quality variants remains playable at its lowest known quality.
+        return (known.ifEmpty { pool }).minWithOrNull(
+            compareBy<PlayerQualityVariant> { it.sortHeight }.thenBy { it.bandwidth ?: Long.MAX_VALUE },
+        )
+    }
+    val withinBudget = if (maxBandwidth == null) withinHeight else withinHeight.filter {
+        it.bandwidth?.let { rate -> rate in 1L..maxBandwidth } == true
+    }
+    if (withinBudget.isEmpty()) {
+        return withinHeight.minWithOrNull(compareBy<PlayerQualityVariant> { it.bandwidth ?: Long.MAX_VALUE }.thenBy { it.sortHeight })
+    }
+    return withinBudget.maxWithOrNull(compareBy<PlayerQualityVariant> { it.sortHeight }.thenBy { it.bandwidth ?: 0L })
+}''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    schedTest=tests/'GenesisProviderSchedulerTest.kt'
+    change(schedTest, '    @Test fun releasesPermitAfterCancellationAndFailure() = runTest {','''    @Test fun lowerBudgetWaitsWithoutCancellingActiveWork() = runTest {
+        var limit = 3
+        val scheduler = GenesisProviderScheduler(3) { limit }
+        val gates = List(3) { CompletableDeferred<Unit>() }
+        var waitingStarted = false
+        val holders = gates.map { gate -> launch { scheduler.execute { gate.await() } } }
+        runCurrent()
+        limit = 1
+        val waiting = launch { scheduler.execute { waitingStarted = true } }
+        runCurrent()
+        gates[0].complete(Unit)
+        gates[1].complete(Unit)
+        runCurrent()
+        assertEquals(false, waitingStarted)
+        gates[2].complete(Unit)
+        waiting.join()
+        holders.forEach { it.join() }
+        assertEquals(true, waitingStarted)
+    }
+
+    @Test fun releasesPermitAfterCancellationAndFailure() = runTest {''')
+    (tests/'BranchNetworkBudgetTest.kt').write_text('''package com.nuvio.app.features.streams
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BranchNetworkBudgetTest {
+    @Test fun parallelWorkFollowsDeviceNetworkAndPlayback() {
+        assertEquals(2, BranchNetworkBudget.providerConcurrency(2048, false, false, false))
+        assertEquals(4, BranchNetworkBudget.providerConcurrency(4096, false, false, false))
+        assertEquals(6, BranchNetworkBudget.providerConcurrency(8192, false, false, false))
+        assertEquals(2, BranchNetworkBudget.providerConcurrency(8192, true, false, false))
+        assertEquals(2, BranchNetworkBudget.providerConcurrency(8192, false, true, false))
+        assertEquals(1, BranchNetworkBudget.providerConcurrency(8192, false, false, true))
+    }
+
+    @Test fun memoryCacheBudget() {
+        assertEquals(4, BranchNetworkBudget.cacheSessionLimit(2048))
+        assertEquals(8, BranchNetworkBudget.cacheSessionLimit(4096))
+        assertEquals(12, BranchNetworkBudget.cacheSessionLimit(8192))
+        assertEquals(600, BranchNetworkBudget.qualityCacheLimit(2048))
+    }
+}
+''',encoding='utf-8')
+    ptests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/player'
+    (ptests/'BranchHlsBudgetTest.kt').write_text('''package com.nuvio.app.features.player
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BranchHlsBudgetTest {
+    private fun variant(height: Int, rate: Long) = PlayerQualityVariant(
+        id = "$height-$rate", name = "$height", width = null, height = height,
+        bandwidth = rate, codecs = "avc1", audioGroupId = null,
+        absoluteUri = "https://example.invalid/video", playbackUrl = "https://example.invalid/video",
+    )
+
+    @Test fun picksSuitableQualityWithoutRemovingManualVariants() {
+        val low = variant(720, 2_000_000)
+        val medium = variant(1080, 5_000_000)
+        val heavy = variant(1080, 12_000_000)
+        val ultra = variant(2160, 20_000_000)
+        val all = listOf(low, medium, heavy, ultra)
+        assertEquals(medium, chooseBranchRecommendedVariant(all, 1080, 6_000_000))
+        assertEquals(ultra, chooseBranchRecommendedVariant(all, null, null))
+        assertEquals(heavy, chooseBranchRecommendedVariant(all, 1080, null))
+        assertEquals(4, all.size)
+    }
+    @Test fun overBudgetOnlyUsesLowestAvailableVariant() {
+        val low = variant(1440, 8_000_000)
+        val high = variant(2160, 20_000_000)
+        assertEquals(low, chooseBranchRecommendedVariant(listOf(high, low), 1080, 6_000_000))
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -3621,6 +3877,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_signed_pagination(m)
     integrate_genesis_playback(m)
     integrate_genesis_recovery(m)
+    integrate_genesis_network(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
