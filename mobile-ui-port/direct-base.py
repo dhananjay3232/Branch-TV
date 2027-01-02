@@ -1207,9 +1207,11 @@ class BranchSourceDiscoveryTest {
 
     @Test fun pastedLinksReuseExistingImportWithoutGuessingUnknownFormats() {
         val url = "https://example.invalid/manifest.json"
-        val formats = listOf("miru-js" to "Miru", "mangayomi-js" to "Mangayomi JS")
+        val formats = listOf("miru" to "Miru", "mangayomi" to "Mangayomi JS", "syncler" to "Syncler Express")
         assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(" $url ", "All", formats, true))
-        assertEquals(BranchStoreImportTarget(url, "miru-js"), branchStoreImportTarget(url, "Miru", formats, true))
+        assertEquals(BranchStoreImportTarget(url, "miru"), branchStoreImportTarget(url, "Miru", formats, true))
+        assertEquals(BranchStoreImportTarget(url, "mangayomi"), branchStoreImportTarget(url, "Mangayomi JS", formats, true))
+        assertEquals(BranchStoreImportTarget(url, "syncler"), branchStoreImportTarget(url, "Syncler Express", formats, true))
         assertEquals(BranchStoreImportTarget(url, plugin = true), branchStoreImportTarget(url, "Nuvio", formats, true))
         assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(url, "CloudStream", formats, true))
         assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(url, "Nuvio", formats, false))
@@ -2827,6 +2829,16 @@ def integrate_genesis_origins(m):
     host=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal/BranchMobileHost.kt'
     android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
     runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(host,'    fun runtimeCapabilities() = engine.runtimeCapabilities()','''    /** Display format from the canonical local route or the persisted signed provider.
+     * This does not authorize execution or fetch a manifest.
+     */
+    fun installedFormat(profile: Int, base: String): String? {
+        if (profile <= 0) return null
+        BranchUniversalCore.baseIdentity(base)?.first?.let { return it.key }
+        val provider = BranchSignedCatalogRouter.providerFromBase(base) ?: return null
+        return vault.store.lifecycle(profile, provider)?.format?.key
+    }
+    fun runtimeCapabilities() = engine.runtimeCapabilities()''')
     change(host,'register: suspend (String) -> Boolean','register: suspend (String, String) -> Boolean')
     change(host,'engine.approveSignedPackage(review,allowUpdates && review.updateCandidate != null,active,register)',
            '''engine.approveSignedPackage(review,allowUpdates && review.updateCandidate != null,active,
@@ -2848,7 +2860,7 @@ def integrate_genesis_origins(m):
         val base = manifestUrl.trimEnd('/').removeSuffix("/manifest.json")
         // Read display metadata for disabled installed add-ons too; execution still uses allowed().
         if (AddonRepository.uiState.value.addons.none { it.manifestUrl.trimEnd('/') == "$base/manifest.json" }) return null
-        return originStore(id)?.getString(originKey(base), null)
+        return host?.installedFormat(id, base)?.takeIf { profile() == id }
     }''')
     change(runtime,'            keep = result is AddAddonResult.Success',
            '''            keep = result is AddAddonResult.Success
@@ -2880,9 +2892,9 @@ def integrate_genesis_origins(m):
         "seanime", "seanime-js" -> "Seanime"
         "sora", "sora-js" -> "Sora"
         "luna", "luna-js" -> "Luna"
-        "mangayomi-js" -> "Mangayomi JS"
+        "mangayomi", "mangayomi-js" -> "Mangayomi JS"
         "mangayomi-dart" -> "Mangayomi Dart"
-        "syncler-express" -> "Syncler Express"
+        "syncler", "syncler-express" -> "Syncler Express"
         "syncler-kosmos" -> "Syncler Kosmos"
         "moviebox", "moviebox-tv" -> "MovieBox"
         "cloudstream", "cloudstream-cs3" -> "CloudStream"
@@ -2903,6 +2915,10 @@ def integrate_genesis_origins(m):
         assertEquals("Branch", BranchGenesisSources.formatName(null))
         assertEquals("Branch", BranchGenesisSources.formatName("untrusted-miru-name"))
         assertEquals("Mangayomi JS", BranchGenesisSources.formatName("MANGAYOMI_JS"))
+        assertEquals("Mangayomi JS", BranchGenesisSources.formatName("mangayomi"))
+        assertEquals("Syncler Express", BranchGenesisSources.formatName("syncler"))
+        assertEquals("Syncler Kosmos", BranchGenesisSources.formatName("syncler-kosmos"))
+        assertEquals("Branch", BranchGenesisSources.formatName("branch-dart"))
         assertEquals("Stremio", BranchGenesisSources.addonOrigin("https://example.invalid/manifest.json"))
     }
 
@@ -3008,6 +3024,61 @@ class BranchCatalogKeysTest {
         val keys = branchCatalogInstanceKeys(input + (extraKey to "three"))
         assertEquals(3, keys.toSet().size)
         assertEquals(extraKey, keys[2])
+    }
+}
+''',encoding='utf-8')
+
+
+def integrate_genesis_signed_pagination(m):
+    root=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features/catalog'
+    data=root/'CatalogData.kt'
+    change(data,'''    val nextSkip = if (parsed.rawItemCount > 0) {
+        (skip ?: 0) + parsed.rawItemCount
+    } else {
+        null
+    }''','''    val nextSkip = branchCatalogNextSkip(manifestUrl, skip, parsed.rawItemCount)''')
+    change(data,'private data class CatalogFetchKey(','''// The signed Branch router uses page numbers translated from 50-item skip units.
+// Advance by one router page even when a provider returns fewer than 50 rows.
+private val branchSignedCatalogManifest =
+    Regex("https://branch-local[.]invalid/signed/[a-z0-9][a-z0-9._-]{2,95}/manifest[.]json")
+
+internal fun branchCatalogNextSkip(manifestUrl: String, skip: Int?, rawItemCount: Int): Int? {
+    if (rawItemCount <= 0) return null
+    val signed = branchSignedCatalogManifest.matches(manifestUrl)
+    val next = (skip ?: 0) + if (signed) 50 else rawItemCount
+    return next.takeIf { !signed || it <= 5000 }
+}
+
+private data class CatalogFetchKey(''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/catalog'
+    tests.mkdir(parents=True,exist_ok=True)
+    (tests/'BranchSignedCatalogPaginationTest.kt').write_text('''package com.nuvio.app.features.catalog
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+class BranchSignedCatalogPaginationTest {
+    private val signed = "https://branch-local.invalid/signed/provider-123/manifest.json"
+
+    @Test fun shortSignedPagesStillAdvanceTheRouterPage() {
+        assertEquals(50, branchCatalogNextSkip(signed, null, 12))
+        assertEquals(100, branchCatalogNextSkip(signed, 50, 1))
+        assertEquals(50, branchCatalogNextSkip(signed, 0, 50))
+        assertNull(branchCatalogNextSkip(signed, 100, 0))
+        assertEquals(5000, branchCatalogNextSkip(signed, 4950, 12))
+        assertNull(branchCatalogNextSkip(signed, 5000, 12))
+    }
+
+    @Test fun ordinaryAddonsKeepTheirOriginalItemOffset() {
+        val remote = "https://example.invalid/manifest.json"
+        assertEquals(12, branchCatalogNextSkip(remote, null, 12))
+        assertEquals(17, branchCatalogNextSkip(remote, 12, 5))
+        assertNull(branchCatalogNextSkip(remote, 12, 0))
+        val otherLocal = "https://branch-local.invalid/m3u/id/manifest.json"
+        assertEquals(12, branchCatalogNextSkip(otherLocal, null, 12))
+        val fake = "https://example.invalid/signed/provider-123/manifest.json"
+        assertEquals(12, branchCatalogNextSkip(fake, null, 12))
     }
 }
 ''',encoding='utf-8')
@@ -3171,6 +3242,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_media(m)
     integrate_genesis_origins(m)
     integrate_genesis_catalog_keys(m)
+    integrate_genesis_signed_pagination(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
