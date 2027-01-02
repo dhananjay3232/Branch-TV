@@ -70,6 +70,7 @@ Build #14 includes the mobile touch repair step. Subsequent source changes add r
 | [Build #15](https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321) | Mobile-only compile attempt failed; no new APK published. |
 | [Build #16](https://github.com/dhananjay3232/Branch-TV/actions/runs/53109538979) | Skipped. A Kotlin `NavigationBarItem` import correction was committed without rebuilding. |
 | [Original mobile UI port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Manual, gated workflow added using the pinned GPL-licensed [NuvioMobile-Enhanced reference](https://github.com/luqmanfadlli/NuvioMobile-Enhanced/tree/cb565881e59ea8b144bb4e5a9be34c2659dc8167). No verified port build or visual parity is claimed. |
+| **Genesis Mobile Core (`direct-base.py`)** | Source-integrated isolated native SDK runtime (`:branch_native_sdk_worker`), CloudStream/Flixclusive compatibility shims & adapters, automatic sub-provider/repository registration, universal catalog & video/audio/subtitle metadata, cross-host playback recovery, and bounded DEX cache. Local `direct-base.py` integration + 18 Java checks passed; CI APK compilation & physical device testing pending. See [genesis-mobile-status.md](docs/genesis-mobile-status.md). |
 
 Real-device testing of touch, navigation, login and playback remains necessary.
 
@@ -221,9 +222,8 @@ flowchart LR
 
 | Workflow | Current scope |
 |:--|:--|
-| [Branch Mobile APK (Update-safe)](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal-fast.yml) | Mobile ARM64 only. Manual release requires the permanent mobile signing key; explicitly marked compile-only pushes do not publish. |
-| [Branch Mobile – Original UI Port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Manual reference audit or mobile build mode; publishing is gated separately. |
-| [Branch TV Universal APK](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-universal.yml) | Separate legacy universal build workflow. |
+| [Branch Mobile – Original UI Port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Mobile ARM64 port (`direct-verify` default, `audit`, `build`, and gated `publish`). |
+| [Branch Mobile & TV Build](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-unified.yml) | Unified dispatch for `mobile-direct-verify` and `tv-universal`. |
 
 For existing APK downloads, use the [published Build #14 release](https://github.com/dhananjay3232/Branch-TV/releases/tag/branch-test-14-1). The workflows listed above have not been run or modified by this README update.
 
