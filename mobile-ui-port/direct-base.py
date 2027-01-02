@@ -2420,6 +2420,143 @@ class BranchGenesisSourcesTest {
     change(repo,'            ).collect { completion ->','''            ).collect { completion ->
                 if (profileAtLoad != ProfileRepository.activeProfileId || kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == false) return@collect''')
 
+def integrate_genesis_media(m):
+    features=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features'
+    tracks=features/'player/PlayerTrackSelection.kt'
+    ranking=features/'streams/SmartStreamRanking.kt'
+    (features/'streams/BranchGenesisMedia.kt').write_text('''package com.nuvio.app.features.streams
+
+import com.nuvio.app.features.player.PlayerSettingsRepository
+import com.nuvio.app.features.player.preferredSubtitleTargetsForSettings
+
+/** Reads only declared track metadata. No probing, cross-release attachment or URL rewriting. */
+internal object BranchGenesisMedia {
+    fun language(value: String): String {
+        val tag = value.trim().lowercase().replace('_', '-')
+        return when (tag.substringBefore('-')) {
+            "hi", "hin", "hindi", "हिंदी", "हिन्दी" -> "hi"
+            "mr", "mar", "marathi", "मराठी" -> "mr"
+            "en", "eng", "english" -> "en"
+            else -> tag
+        }
+    }
+
+    fun subtitleTargets(): List<String> =
+        preferredSubtitleTargetsForSettings(PlayerSettingsRepository.uiState.value)
+            .map(::language).filter { it.isNotBlank() }.distinct()
+
+    fun subtitleBonus(stream: StreamItem, wanted: List<String>): Double {
+        if (wanted.isEmpty() || stream.externalSubtitles.isEmpty()) return 0.0
+        for ((index, code) in wanted.withIndex()) {
+            if (stream.externalSubtitles.any { it.url.isNotBlank() && language(it.language) == code }) {
+                return if (index == 0) 2.0 else 1.0
+            }
+        }
+        return 0.0
+    }
+
+    // Restrict automatic picks only if an eligible alternative exists. Keep manual options visible.
+    fun <T> forDevice(items: List<T>, target: SmartTarget, lines: (T) -> Int?): List<T> {
+        val limit = target.explicitLimit ?: if (target.saveData) target.lines else return items
+        return items.filter { item -> lines(item)?.let { it <= limit } == true }.ifEmpty { items }
+    }
+}
+''',encoding='utf-8')
+    change(ranking,'    val languages: List<String> = emptyList(),',
+           '    val languages: List<String> = emptyList(),\n    val subtitleTargets: List<String> = emptyList(),')
+    change(ranking,'            languages = runCatching { SmartLanguageReader.preferredLanguages() }.getOrDefault(emptyList()),',
+           '''            languages = runCatching { SmartLanguageReader.preferredLanguages() }.getOrDefault(emptyList()),
+            subtitleTargets = BranchGenesisMedia.subtitleTargets(),''')
+    change(ranking,'''        val primary = preferred.firstOrNull() ?: return 0.0
+        val secondary = preferred.drop(1).toSet()
+        val codes = if (primary == "en" && languages.codes.isEmpty() && !languages.multiAudio) setOf("en") else languages.codes''',
+           '''        val primary = preferred.firstOrNull()?.let(BranchGenesisMedia::language) ?: return 0.0
+        val secondary = preferred.drop(1).map(BranchGenesisMedia::language).toSet()
+        val codes = languages.codes.map(BranchGenesisMedia::language).toSet()''')
+    change(ranking,'        preferred.firstOrNull { it in languages.codes }',
+           '''        preferred.firstOrNull { pref ->
+            languages.codes.any { BranchGenesisMedia.language(it) == BranchGenesisMedia.language(pref) }
+        }''')
+    for suffix in (' + bingeBonus', ''):
+        change(ranking,'score(info, device, target, runtimeSeconds)'+suffix+', index)',
+               'score(info, device, target, runtimeSeconds) + BranchGenesisMedia.subtitleBonus(stream, target.subtitleTargets)'+suffix+', index)')
+    change(ranking,'            .let { all -> all.filter { it.info.instant != SmartInstant.NO }.ifEmpty { all } }',
+           '''            .let { all -> all.filter { it.info.instant != SmartInstant.NO }.ifEmpty { all } }
+            .let { candidates ->
+                val preferred = BranchGenesisMedia.forDevice(candidates, target) { it.info.resolution?.lines }
+                if (preferred.size == candidates.size) candidates else {
+                    val preferredIndexes = preferred.mapTo(mutableSetOf()) { it.index }
+                    preferred + candidates.filterNot { it.index in preferredIndexes }
+                }
+            }''')
+    change(ranking,'        val best = playable.minWithOrNull(bestMatchOrder)?.let {',
+           '''        val picks = BranchGenesisMedia.forDevice(playable, target) { it.info.resolution?.lines }
+        val best = picks.minWithOrNull(bestMatchOrder)?.let {''')
+    change(tracks,'            subtitle.id == id && (','''            subtitle.id == id &&
+                (preference.subtitleLanguage.isNullOrBlank() ||
+                    addonSubtitleMatchesLanguage(subtitle, preference.subtitleLanguage.orEmpty())) && (''')
+    # IDs can be reused for a different language or subtitle type on another server.
+    change(tracks,'    val languageCandidates = tracks.filter { languageMatchesPreference(it.language, targetLanguage) }',
+           '''    val languageCandidates = tracks.filter {
+        languageMatchesPreference(it.language, targetLanguage) ||
+            (it.language.isNullOrBlank() || it.language.equals("und", true)) &&
+                audioTrackMatchesLanguage(it, targetLanguage)
+    }''')
+    change(tracks,'        tracks.firstOrNull { it.id == trackId }?.let { return it.index }',
+           '''        tracks.firstOrNull { track ->
+            track.id == trackId &&
+                (preference.subtitleIsForced == null || preference.subtitleIsForced == track.isForced) &&
+                (preference.subtitleLanguage.isNullOrBlank() ||
+                    subtitleTrackMatchesLanguage(track, preference.subtitleLanguage.orEmpty()))
+        }?.let { return it.index }''')
+    change(tracks,'''    val forcedFiltered = if (preference.subtitleIsForced == true) {
+        languageCandidates.filter { index -> tracks[index].isForced }
+    } else {
+        languageCandidates
+    }''','''    val forcedFiltered = languageCandidates.filter { index ->
+        preference.subtitleIsForced == null || tracks[index].isForced == preference.subtitleIsForced
+    }''')
+    change(tracks,'''        val forcedNameMatches = if (preference.subtitleIsForced == true) {
+            nameMatches.filter { it.isForced }
+        } else {
+            nameMatches
+        }''','''        val forcedNameMatches = nameMatches.filter {
+            (preference.subtitleIsForced == null || it.isForced == preference.subtitleIsForced) &&
+                (preference.subtitleLanguage.isNullOrBlank() ||
+                    subtitleTrackMatchesLanguage(it, preference.subtitleLanguage.orEmpty()))
+        }''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    (tests/'BranchGenesisMediaTest.kt').write_text('''package com.nuvio.app.features.streams
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BranchGenesisMediaTest {
+    @Test fun matchingTracksOnly() {
+        val stream = StreamItem(addonName = "A", addonId = "1", externalSubtitles = listOf(
+            StreamSubtitle("", "en"), StreamSubtitle("https://example.invalid/sub", "mar"),
+        ))
+        assertEquals("hi", BranchGenesisMedia.language("hi_IN"))
+        assertEquals("mr", BranchGenesisMedia.language("मराठी"))
+        assertEquals("en", BranchGenesisMedia.language("eng"))
+        assertEquals(2.0, BranchGenesisMedia.subtitleBonus(stream, listOf("mr")))
+        assertEquals(1.0, BranchGenesisMedia.subtitleBonus(stream, listOf("en", "mr")))
+        assertEquals(0.0, BranchGenesisMedia.subtitleBonus(stream, emptyList()))
+        assertEquals(0.0, BranchGenesisMedia.subtitleBonus(stream, listOf("en")))
+    }
+
+    @Test fun fallbackAndManualChoices() {
+        val target = SmartTarget(1080, null, 2.5, 6.0, true)
+        val all = listOf<Int?>(2160, 720, null, 1080)
+        assertEquals(listOf<Int?>(720, 1080), BranchGenesisMedia.forDevice(all, target) { it })
+        assertEquals(all, BranchGenesisMedia.forDevice(all, target.copy(saveData = false)) { it })
+        val high = listOf(2160)
+        assertEquals(high, BranchGenesisMedia.forDevice(high, target) { it })
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -2575,6 +2712,7 @@ class BranchMobileHost(context: Context) {
     integrate_repository_store(m)
     integrate_genesis_scheduler(m)
     integrate_genesis_sources(m)
+    integrate_genesis_media(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
