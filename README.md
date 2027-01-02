@@ -263,7 +263,9 @@ The current mobile-only workflow includes a previous-release version check and a
 
 AI-assisted implementation, build automation and documentation: ChatGPT (OpenAI). See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
-Branch builds on the open-source [NuvioTV-Cinema](https://github.com/gadgetcue/NuvioTV-Cinema) and [NuvioTV](https://github.com/NuvioMedia/NuvioTV) projects. Upstream copyright, credits and GPL-3.0 obligations are retained. Third-party libraries, providers and assets have their own applicable terms. The application does not host media or grant rights to copyrighted content. Use only legitimate, authorized sources.
+Branch builds on the open-source [NuvioTV-Cinema](https://github.com/gadgetcue/NuvioTV-Cinema) and [NuvioTV](https://github.com/NuvioMedia/NuvioTV) projects.
+
+**Connected upstream forks:** [NuvioMobile-Enhanced](https://github.com/dhananjay3232/NuvioMobile-Enhanced) · [NuvioTV-Cinema](https://github.com/dhananjay3232/NuvioTV-Cinema) · [FR-Badges](https://github.com/dhananjay3232/FR-Badges) · [Miru repo](https://github.com/dhananjay3232/repo) — roles, pinned commits and the safe update process are documented in [docs/upstream-repositories.md](docs/upstream-repositories.md). Upstream copyright, credits and GPL-3.0 obligations are retained. Third-party libraries, providers and assets have their own applicable terms. The application does not host media or grant rights to copyrighted content. Use only legitimate, authorized sources.
 
 ---
 
