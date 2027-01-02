@@ -3084,6 +3084,228 @@ class BranchSignedCatalogPaginationTest {
 ''',encoding='utf-8')
 
 
+def integrate_genesis_playback(m):
+    app = m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    root = app/'features/streams'
+    ranking = root/'SmartStreamRanking.kt'
+    repo = root/'StreamsRepository.kt'
+    screen = root/'StreamsScreen.kt'
+    tablet = root/'StreamsTabletLayout.kt'
+    dest = app/'StreamDestination.kt'
+    # The queue contains only currently filtered, selectable, device-eligible streams.
+    change(ranking, '    val emptyBecauseOfFilters: Boolean,\n)', '    val emptyBecauseOfFilters: Boolean,\n    val bestCandidates: List<StreamItem> = emptyList(),\n)')
+    change(ranking, '            emptyBecauseOfFilters = total > 0 && shown == 0,', '            emptyBecauseOfFilters = total > 0 && shown == 0,\n            bestCandidates = picks.sortedWith(bestMatchOrder).map { it.stream }.distinct(),')
+    (root/'BranchPlaybackQueue.kt').write_text("""package com.nuvio.app.features.streams
+
+internal fun <T> branchPlaybackCandidates(first: T, ranked: List<T>): List<T> =
+    (listOf(first) + ranked).distinct()
+
+internal fun <T> branchAutoPlayRemaining(candidates: List<T>, failed: T): List<T> {
+    val index = candidates.indexOf(failed)
+    return (if (index >= 0) candidates.drop(index + 1) else candidates)
+        .filterNot { it == failed }.distinct()
+}
+""", encoding='utf-8')
+    change(repo, '''            val failedIndex = current.autoPlayCandidates.indexOf(stream)
+            val remaining = if (failedIndex >= 0) {
+                current.autoPlayCandidates.drop(failedIndex + 1)
+            } else {
+                current.autoPlayCandidates.drop(1)
+            }''','''            // Ignore an old result after the active candidate has already advanced.
+            if (current.autoPlayStream != stream) {
+                hasNext = current.autoPlayStream != null
+                return@update current
+            }
+            val remaining = branchAutoPlayRemaining(current.autoPlayCandidates, stream)''')
+    callback = '    onBestStreamsSelected: (List<StreamItem>, Long?, Float?) -> Unit,\n'
+    change(screen, '    onBack: () -> Unit,\n    modifier: Modifier = Modifier,\n) {\n    LaunchedEffect(Unit)', '''    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onBestStreamsSelected: (List<StreamItem>, Long?, Float?) -> Unit = { streams, position, fraction ->
+        streams.firstOrNull()?.let { onStreamSelected(it, position, fraction) }
+    },
+) {
+    LaunchedEffect(Unit)''')
+    s = screen.read_text()
+    old = '                onStreamSelected = onStreamSelected,\n                onStreamLongPress = { stream -> streamActionsTarget = stream },'
+    assert s.count(old) == 2
+    screen.write_text(s.replace(old, old.replace('                onStreamLongPress', '                onBestStreamsSelected = onBestStreamsSelected,\n                onStreamLongPress')), encoding='utf-8')
+    for file in (screen, tablet):
+        s = file.read_text()
+        start = s.index('fun MobileStreamsLayout(' if file == screen else 'fun TabletStreamsLayout(')
+        end = s.index(') {', start)
+        head = s[start:end]
+        assert head.count('    onStreamLongPress:') == 1
+        s = s[:start] + head.replace('    onStreamLongPress:', callback + '    onStreamLongPress:') + s[end:]
+        old = 'onPlay = { stream -> onStreamSelected(stream, resumePositionMs, resumeProgressFraction) },'
+        assert s.count(old) == 1
+        file.write_text(s.replace(old, 'onPlay = { stream -> onBestStreamsSelected(branchPlaybackCandidates(stream, state.result?.bestCandidates.orEmpty()), resumePositionMs, resumeProgressFraction) },'), encoding='utf-8')
+
+    # Use the original preparation pipeline. A failed candidate may advance; a consent prompt never does.
+    s = dest.read_text()
+    start = s.index('    fun openSelectedStream(')
+    end = s.index('    LaunchedEffect(reuseNavigated)', start)
+    block = s[start:end]
+    def sub(old, new, count=1):
+        nonlocal block
+        assert block.count(old) == count, old
+        block = block.replace(old, new)
+    sub('        saveForReuse: Boolean = true,\n    ) {', '''        saveForReuse: Boolean = true,
+        onPreparationFailure: (() -> Boolean)? = null,
+        isCurrent: () -> Boolean = { true },
+    ) {
+        if (!isCurrent()) return
+        fun advance(): Boolean = !isCurrent() || onPreparationFailure?.invoke() == true''')
+    sub('                    saveForReuse = false,\n', '                    saveForReuse = false,\n                    onPreparationFailure = onPreparationFailure,\n                    isCurrent = isCurrent,\n', 3)
+    sub('                    forceInternal = true,\n                )\n            }\n            return\n        }\n        if (DirectDebrid', '                    forceInternal = true,\n                    onPreparationFailure = onPreparationFailure,\n                    isCurrent = isCurrent,\n                )\n            }\n            return\n        }\n        if (DirectDebrid')
+    sub('                        forceInternal = forceInternal,\n                    )\n                    else -> {', '                        forceInternal = forceInternal,\n                        onPreparationFailure = onPreparationFailure,\n                        isCurrent = isCurrent,\n                    )\n                    else -> {\n                        if (advance()) return@launch')
+    sub('                    CloudStreamSource.resolve(stream)\n                } finally {', '''                    CloudStreamSource.resolve(stream)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } finally {''')
+    sub('                    NuvioToastController.show(getString(Res.string.cloud_library_play_failed))', '                    if (!advance()) NuvioToastController.show(getString(Res.string.cloud_library_play_failed))')
+    sub('UsenetPlayback.fallbackSession(stream, streamsUiState.allStreams)', 'UsenetPlayback.fallbackSession(stream, if (onPreparationFailure == null) streamsUiState.allStreams else listOf(stream))')
+    sub('                    NuvioToastController.show(UsenetPlayback.failureMessage(error))', '                    if (!advance()) NuvioToastController.show(UsenetPlayback.failureMessage(error))')
+    sub('                        NuvioToastController.show(error.serverPlaybackMessage())', '                        if (!advance()) NuvioToastController.show(error.serverPlaybackMessage())')
+    sub('                val prepared = runCatching { ServerPlayback.prepare(stream) }\n                    .onFailure { if (it is CancellationException) throw it }\n                    .getOrElse { error ->\n                        preparingServerStream = false\n                        if (!advance()) NuvioToastController.show(error.serverPlaybackMessage())\n                        return@launch\n                    }\n                val serverResumeMs = serverResumePositionMs(prepared)\n                preparingServerStream = false',
+        '                val prepared = try {\n                    ServerPlayback.prepare(stream)\n                } catch (cancelled: CancellationException) {\n                    throw cancelled\n                } catch (error: Exception) {\n                    if (!advance()) NuvioToastController.show(error.serverPlaybackMessage())\n                    return@launch\n                } finally {\n                    preparingServerStream = false\n                }\n                val serverResumeMs = serverResumePositionMs(prepared)')
+    sub('''                val resolved = DirectDebridPlaybackResolver.resolveToPlayableStream(
+                    stream = stream,
+                    season = launch.seasonNumber,
+                    episode = launch.episodeNumber,
+                )
+                resolvingDebridStream = false''','''                val resolved = try {
+                    DirectDebridPlaybackResolver.resolveToPlayableStream(
+                        stream = stream,
+                        season = launch.seasonNumber,
+                        episode = launch.episodeNumber,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (!advance()) NuvioToastController.show("Unable to prepare this stream")
+                    return@launch
+                } finally {
+                    resolvingDebridStream = false
+                }''')
+    sub('''                val resolved = YouTubeStreamResolver.Default.resolve(stream)
+                resolvingYouTubeStream = false''','''                val resolved = try {
+                    YouTubeStreamResolver.Default.resolve(stream)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    resolvingYouTubeStream = false
+                }''')
+    sub('                    NuvioToastController.show(getString(Res.string.youtube_resolution_failed))', '                    if (!advance()) NuvioToastController.show(getString(Res.string.youtube_resolution_failed))')
+    sub('''            if (opened) {
+                StreamsRepository.cancelLoading()
+            }
+            return
+        }
+        val sourceUrl = stream.playableDirectUrl ?: return''','''            if (opened) {
+                StreamsRepository.cancelLoading()
+            } else {
+                advance()
+            }
+            return
+        }
+        val sourceUrl = stream.playableDirectUrl ?: run {
+            advance()
+            return
+        }''')
+    sub('''                openExternalPlayback(playerLaunch)
+                StreamsRepository.cancelLoading()''','''                if (!isCurrent()) return@launch
+                val opened = openExternalPlayback(playerLaunch)
+                if (opened || !advance()) StreamsRepository.cancelLoading()''')
+    # A new selection invalidates callbacks from the previous selection.
+    block += '''    var branchBestGeneration by remember(route.launchId, effectiveVideoId) { mutableStateOf(0L) }
+    fun openBestStreams(candidates: List<StreamItem>, position: Long?, fraction: Float?) {
+        if (preparingServerStream || resolvingDebridStream || resolvingYouTubeStream) return
+        val items = candidates.distinct()
+        val generation = ++branchBestGeneration
+        fun attempt(index: Int) {
+            if (generation != branchBestGeneration) return
+            val candidate = items.getOrNull(index) ?: return
+            openSelectedStream(
+                stream = candidate,
+                resolvedResumePositionMs = position,
+                resolvedResumeProgressFraction = fraction,
+                forceExternal = launch.forceExternalPlayer,
+                forceInternal = false,
+                isCurrent = { generation == branchBestGeneration },
+                onPreparationFailure = {
+                    if (generation != branchBestGeneration || index + 1 >= items.size) {
+                        false
+                    } else {
+                        streamRouteScope.launch {
+                            kotlinx.coroutines.yield()
+                            attempt(index + 1)
+                        }
+                        true
+                    }
+                },
+            )
+        }
+        attempt(0)
+    }
+
+'''
+    s = s[:start] + block + s[end:]
+    dest.write_text(s, encoding='utf-8')
+    change(dest, '''        } else {
+            selectedStream
+        }
+        val sourceUrl = stream.playableDirectUrl''','''        } else if (selectedStream.youTubeIdToResolve != null) {
+            val resolved = try {
+                YouTubeStreamResolver.Default.resolve(selectedStream)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            resolved ?: run {
+                if (!StreamsRepository.skipAutoPlayStream(selectedStream)) {
+                    NuvioToastController.show(getString(Res.string.youtube_resolution_failed))
+                }
+                return@LaunchedEffect
+            }
+        } else {
+            selectedStream
+        }
+        val sourceUrl = stream.playableDirectUrl''')
+    change(dest, '                onStreamSelected = { stream, resolvedResumePositionMs, resolvedResumeProgressFraction ->\n                    openSelectedStream(', '                onStreamSelected = { stream, resolvedResumePositionMs, resolvedResumeProgressFraction ->\n                    branchBestGeneration++\n                    openSelectedStream(')
+    change(dest, '                onStreamActionOpen = { stream, openExternally, resolvedResumePositionMs, resolvedResumeProgressFraction ->\n                    openSelectedStream(', '''                onBestStreamsSelected = { candidates, position, fraction ->
+                    openBestStreams(candidates, position, fraction)
+                },
+                onStreamActionOpen = { stream, openExternally, resolvedResumePositionMs, resolvedResumeProgressFraction ->
+                    branchBestGeneration++
+                    openSelectedStream(''')
+    tests = m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    (tests/'BranchPlaybackQueueTest.kt').write_text("""package com.nuvio.app.features.streams
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BranchPlaybackQueueTest {
+    @Test fun preferredFirstWithoutDuplicates() {
+        assertEquals(listOf("a", "b", "c"), branchPlaybackCandidates("a", listOf("b", "a", "b", "c")))
+    }
+    @Test fun failureDoesNotRepeatCandidate() {
+        assertEquals(listOf("b", "c"), branchAutoPlayRemaining(listOf("a", "b", "a", "c", "b"), "a"))
+    }
+    @Test fun unknownFailureDoesNotDiscardNextCandidate() {
+        assertEquals(listOf("b", "c"), branchAutoPlayRemaining(listOf("b", "c"), "a"))
+    }
+    @Test fun queueExhaustion() {
+        assertEquals(emptyList(), branchAutoPlayRemaining(listOf("a"), "a"))
+    }
+}
+""", encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -3243,6 +3465,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_origins(m)
     integrate_genesis_catalog_keys(m)
     integrate_genesis_signed_pagination(m)
+    integrate_genesis_playback(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
