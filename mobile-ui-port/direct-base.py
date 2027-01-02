@@ -788,17 +788,6 @@ internal fun LazyListScope.branchExtensionStoreContent() {
     item(key = "branch-extension-store") { BranchExtensionStore() }
 }
 
-internal fun LazyListScope.branchComingSoonContent() {
-    item(key = "branch-store-coming-soon") {
-        NuvioSurfaceCard {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Branch Store", style = MaterialTheme.typography.titleLarge)
-                Text("Coming Soon", style = MaterialTheme.typography.bodyLarge)
-            }
-        }
-    }
-}
-
 @Composable
 private fun BranchExtensionStore() {
     val addons by AddonRepository.uiState.collectAsStateWithLifecycle()
@@ -914,7 +903,7 @@ private fun BranchExtensionStore() {
                         FilterChip(selected = group == name, onClick = { group = name; pageSize = 24 }, label = {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Icon(Icons.Rounded.Extension, contentDescription = null)
-                                Text(name)
+                                Text(if (name in listOf("CloudStream","Flixclusive","Vega","Seanime","Sora","Luna","Mangayomi JS","Mangayomi Dart","Syncler Express","Syncler Kosmos","MovieBox")) "$name · Import only" else name)
                             }
                         })
                     }
@@ -1109,19 +1098,12 @@ def integrate_extension_store(m):
         category = SettingsCategory.Watch,
         parentPage = ContentDiscovery,
     ),
-    BranchStore(
-        titleRes = Res.string.branch_store_title,
-        category = SettingsCategory.Watch,
-        parentPage = ContentDiscovery,
-    ),
     Addons(
 ''')
     change(p,'        SettingsPage.Addons -> Icons.Default.Extension','''        SettingsPage.BranchExtensionStore -> Icons.Default.Extension
-        SettingsPage.BranchStore -> Icons.Default.GridView
         SettingsPage.Addons -> Icons.Default.Extension''')
     p=common/'features/settings/ContentDiscoverySettingsPage.kt'
     change(p,'    onAddonsClick: () -> Unit,','''    onExtensionStoreClick: () -> Unit,
-    onBranchStoreClick: () -> Unit,
     onAddonsClick: () -> Unit,''')
     change(p,'''                SettingsNavigationRow(
                     title = stringResource(Res.string.compose_settings_page_addons),''','''                SettingsNavigationRow(
@@ -1131,43 +1113,33 @@ def integrate_extension_store(m):
                     onClick = onExtensionStoreClick,
                 )
                 SettingsNavigationRow(
-                    title = "Branch Store",
-                    description = "Coming Soon",
-                    isTablet = isTablet,
-                    onClick = onBranchStoreClick,
-                )
-                SettingsNavigationRow(
                     title = stringResource(Res.string.compose_settings_page_addons),''')
     p=common/'features/settings/SettingsScreen.kt'
     change(p,'''                SettingsPage.ContentDiscovery -> contentDiscoveryContent(
                     isTablet = false,
                     showPluginsEntry = AppFeaturePolicy.pluginsEnabled,''','''                SettingsPage.BranchExtensionStore -> com.nuvio.app.features.addons.branchExtensionStoreContent()
-                SettingsPage.BranchStore -> com.nuvio.app.features.addons.branchComingSoonContent()
                 SettingsPage.ContentDiscovery -> contentDiscoveryContent(
                     isTablet = false,
                     showPluginsEntry = AppFeaturePolicy.pluginsEnabled,
                     onExtensionStoreClick = { onPageChange(SettingsPage.BranchExtensionStore) },
-                    onBranchStoreClick = { onPageChange(SettingsPage.BranchStore) },''')
+''')
     change(p,'''                    SettingsPage.ContentDiscovery -> contentDiscoveryContent(
                         isTablet = true,
                         showPluginsEntry = AppFeaturePolicy.pluginsEnabled,''','''                    SettingsPage.BranchExtensionStore -> com.nuvio.app.features.addons.branchExtensionStoreContent()
-                    SettingsPage.BranchStore -> com.nuvio.app.features.addons.branchComingSoonContent()
                     SettingsPage.ContentDiscovery -> contentDiscoveryContent(
                         isTablet = true,
                         showPluginsEntry = AppFeaturePolicy.pluginsEnabled,
                         onExtensionStoreClick = { openInlinePage(SettingsPage.BranchExtensionStore) },
-                        onBranchStoreClick = { openInlinePage(SettingsPage.BranchStore) },''')
+''')
     # Kotlin extensions are imported and called on the current LazyListScope.
     s=p.read_text()
     s=s.replace('import com.nuvio.app.features.whatsnew.WhatsNewSettingsScreen','''import com.nuvio.app.features.whatsnew.WhatsNewSettingsScreen
 import com.nuvio.app.features.addons.branchExtensionStoreContent
-import com.nuvio.app.features.addons.branchComingSoonContent''')
+''')
     s=s.replace('-> com.nuvio.app.features.addons.branchExtensionStoreContent()', '-> branchExtensionStoreContent()')
-    s=s.replace('-> com.nuvio.app.features.addons.branchComingSoonContent()', '-> branchComingSoonContent()')
     p.write_text(s)
     p=m/'composeApp/src/commonMain/composeResources/values/strings.xml'
     change(p,'</resources>','''    <string name="branch_extension_store_title">Extension Store</string>
-    <string name="branch_store_title">Branch Store</string>
 </resources>''')
     p=common/'features/settings/SettingsSearch.kt'
     change(p,'''    addPage(
@@ -1177,12 +1149,6 @@ import com.nuvio.app.features.addons.branchComingSoonContent''')
         key = "branch-extension-store",
         title = "Extension Store",
         description = "Discover, install and manage sources",
-    )
-    addPage(
-        page = SettingsPage.BranchStore,
-        key = "branch-store",
-        title = "Branch Store",
-        description = "Coming Soon",
     )
     addPage(
         page = SettingsPage.Addons,
@@ -5843,6 +5809,9 @@ def main():
             if file.suffix in ('.kt','.java'): copy(file,core/directory/file.name)
     for rel in ('addon/BridgeSourceFormat.kt','profile/ProfileScopedCredentialStore.kt','profile/ProtectedProfilePreferences.kt','plugin/NativeExtensionSource.kt'):
         copy(original/rel,core/rel)
+    # Telegram has no native format or adapter; do not advertise it as integrated.
+    bridge_format=core/'addon/BridgeSourceFormat.kt'
+    change(bridge_format,'    TELEGRAM("Telegram", "cinematelegram"),\n','')
     full=b/'app/src/full/java/com/nuvio/tv/core'
     for rel in ('universal/BranchAndroidIsolatedJs.kt','universal/BranchIsolatedJsService.kt','plugin/NativeExtensionRuntime.kt'):
         copy(full/rel,core/rel)
