@@ -3716,6 +3716,253 @@ class BranchHlsBudgetTest {
 ''',encoding='utf-8')
 
 
+def integrate_genesis_provider_bridges(m):
+    """Install explicit, locally reviewed HTTP bridges in Mobile's copied engine only."""
+    core=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal'
+    app=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    forms=core/'BranchUniversalCore.kt'
+    change(forms,'    BRANCH_EXTENSION("branch-extension",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series","tv","music"),null);','''    CLOUDSTREAM_HTTP("cloudstream-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
+    FLIXCLUSIVE_HTTP("flixclusive-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
+    LUNA_HTTP("luna-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
+    BRANCH_EXTENSION("branch-extension",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series","tv","music"),null);''')
+    # One explicit capability list is shared by loader, repository and runtime. No name guessing.
+    (core/'BranchAuthorizedHttpBridge.kt').write_text('''package com.nuvio.tv.core.universal
+
+internal object BranchAuthorizedHttpBridge {
+    val formats = setOf(BranchNativeFormat.CLOUDSTREAM_HTTP, BranchNativeFormat.FLIXCLUSIVE_HTTP, BranchNativeFormat.LUNA_HTTP)
+
+    fun label(format:BranchNativeFormat):String? = when(format) {
+        BranchNativeFormat.CLOUDSTREAM_HTTP -> "CloudStream HTTP bridge"
+        BranchNativeFormat.FLIXCLUSIVE_HTTP -> "Flixclusive HTTP bridge"
+        BranchNativeFormat.LUNA_HTTP -> "Luna HTTP bridge"
+        else -> null
+    }
+}
+''',encoding='utf-8')
+    extension=core/'BranchExtensionRuntime.kt'
+    change(extension,'        fun adapter(type:String)=adapters[type]','        val mediaTypes get()=adapters.keys\n        fun adapter(type:String)=adapters[type]')
+    change(extension,'''        if(m.entrypoint!=ENTRYPOINT||m.format!=BranchNativeFormat.BRANCH_EXTENSION||m.runtime!=BranchRuntimeComponent.HTTP_JSON)return false
+        val module=parse(bytes)
+        return module.operations==m.operations&&m.origins.containsAll(module.origins())''','''        if(m.entrypoint!=ENTRYPOINT||m.format.family!=BranchRuntimeFamily.EXTENSION_PROVIDER||m.runtime!=BranchRuntimeComponent.HTTP_JSON)return false
+        val module=parse(bytes)
+        if(!m.format.types.containsAll(module.mediaTypes))return false
+        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false
+        return module.operations==m.operations&&m.origins.containsAll(module.origins())''')
+    change(extension,'        if(lease.format!=BranchNativeFormat.BRANCH_EXTENSION||lease.operation!=request.operation)return BranchTaskResult.Unavailable',
+        '        if(lease.format.family!=BranchRuntimeFamily.EXTENSION_PROVIDER||request.type !in lease.format.types||lease.operation!=request.operation)return BranchTaskResult.Unavailable')
+    special=core/'BranchSpecialProviderLoader.kt'
+    change(special,'            "moviebox"->BranchNativeFormat.MOVIEBOX\n            else->error("Unsupported special loader")','''            "moviebox"->BranchNativeFormat.MOVIEBOX
+            "cloudstream-http"->BranchNativeFormat.CLOUDSTREAM_HTTP
+            "flixclusive-http"->BranchNativeFormat.FLIXCLUSIVE_HTTP
+            "luna-http"->BranchNativeFormat.LUNA_HTTP
+            else->error("Unsupported special loader")''')
+    change(special,'        val origin=BranchOriginPolicy.origin(BranchOriginPolicy.http(website))','        val origin=BranchOriginPolicy.origin(BranchOriginPolicy.http(website))\n        val approvedOrigins=linkedSetOf(origin)')
+    change(special,'''            else->error("Unsupported")
+        }
+        val hash''','''            in BranchAuthorizedHttpBridge.formats->{
+                val required=setOf("schema","name","website","type","format","routes")
+                require(row.keys.containsAll(required) && row.keys.all{it in required || it=="mediaOrigins"})
+                require(BranchOriginPolicy.http(website).scheme=="https")
+                val routes=row["routes"] as? Map<*,*>?:error("Routes required")
+                ops=routes.keys.map{BranchProviderOperation.valueOf(it as String)}.toSet()
+                require(ops==baseOps||ops==baseOps+BranchProviderOperation.META)
+                val mediaOrigins=if("mediaOrigins" in row) row["mediaOrigins"] as? List<*>?:error("Origins must be a list") else emptyList<Any>()
+                require(mediaOrigins.size<=7)
+                for(value in mediaOrigins){
+                    val url=label(value,512)
+                    val uri=BranchOriginPolicy.http(url)
+                    require(uri.scheme=="https" && url==BranchOriginPolicy.origin(uri))
+                    require(approvedOrigins.add(url))
+                }
+                val lines=routes.entries.sortedBy{it.key.toString()}.map{(k,v)->
+                    val target=BranchOriginPolicy.http(v as String)
+                    require(target.scheme=="https"&&BranchOriginPolicy.origin(target)==origin&&target.rawQuery==null&&target.normalize()==target)
+                    "rest\\t$type\\t$k\\t${target.toASCIIString()}"
+                }
+                artifact=("BRANCH-EXTENSION-1\\n"+lines.joinToString("\\n")+"\\n").toByteArray(Charsets.US_ASCII)
+                entry=BranchExtensionModule.ENTRYPOINT;runtime=BranchRuntimeComponent.HTTP_JSON
+            }
+            else->error("Unsupported")
+        }
+        val hash''')
+    change(special,'entry,listOf(origin),ops,hash,BranchDirectJsImport.KEY_ID)', 'entry,approvedOrigins.toList(),ops,hash,BranchDirectJsImport.KEY_ID)')
+    change(special,'        val m=BranchProviderManifest(1,"${BranchDirectJsImport.ID_PREFIX}${f.key}.$hash",','''        val identityHash=if(f in BranchAuthorizedHttpBridge.formats)
+            BranchProviderPackage.sha256((hash+"\\n"+approvedOrigins.sorted().joinToString("\\n")).toByteArray(Charsets.UTF_8)) else hash
+        val m=BranchProviderManifest(1,"${BranchDirectJsImport.ID_PREFIX}${f.key}.$identityHash",''')
+    change(special,'''            BranchNativeFormat.BRANCH_DART->BranchDartModule.valid(m,artifact);else->BranchSignedHttpRoutes.valid(m,artifact)})''','''            BranchNativeFormat.BRANCH_DART->BranchDartModule.valid(m,artifact)
+            in BranchAuthorizedHttpBridge.formats->BranchExtensionModule.valid(m,artifact)
+            else->BranchSignedHttpRoutes.valid(m,artifact)})''')
+    repository=core/'BranchRepositoryImport.kt'
+    change(repository,'val embedded:String?=null,val expectedSha256:String?=null,val specialConfig:String?=null)',
+        'val embedded:String?=null,val expectedSha256:String?=null,val specialConfig:String?=null,val descriptor:Boolean=false)')
+    change(repository,'''                    require(row.keys.all{it in setOf("name","format","scriptUrl","website","type","seed","sha256")})
+                    val format=requireNotNull(BranchNativeFormat.find(str(row,"format")))
+                    candidate(str(row,"name"),format,script(u,str(row,"scriptUrl")),str(row,"website"),str(row,"type"),
+                        (row["seed"] as? String).orEmpty(),digest=row["sha256"]?.let{it as? String?:error("Invalid digest")})''','''                    val format=requireNotNull(BranchNativeFormat.find(str(row,"format")))
+                    if("descriptorUrl" in row){
+                        require(row.keys==setOf("name","format","descriptorUrl","website","type","sha256"))
+                        require(format in BranchAuthorizedHttpBridge.formats)
+                        val target=source(u.resolve(str(row,"descriptorUrl")).toASCIIString())
+                        require(target.path.endsWith(".json",true))
+                        val website=BranchOriginPolicy.http(str(row,"website")).also{require(it.scheme=="https"&&it.rawQuery==null)}.toASCIIString()
+                        val type=str(row,"type");require(type in format.types)
+                        val hash=str(row,"sha256");require(hash.matches(Regex("[0-9a-f]{64}")))
+                        Candidate(name(row["name"]),BranchDirectJsImport.Draft(format,target.toASCIIString(),website,type),
+                            expectedSha256=hash,descriptor=true)
+                    }else{
+                        require(row.keys.all{it in setOf("name","format","scriptUrl","website","type","seed","sha256")})
+                        candidate(str(row,"name"),format,script(u,str(row,"scriptUrl")),str(row,"website"),str(row,"type"),
+                            (row["seed"] as? String).orEmpty(),digest=row["sha256"]?.let{it as? String?:error("Invalid digest")})
+                    }''')
+    change(repository,'''        require(candidate.expectedSha256==null||BranchProviderPackage.sha256(bytes)==candidate.expectedSha256)
+        return if(candidate.embedded!=null)''','''        require(candidate.expectedSha256==null||BranchProviderPackage.sha256(bytes)==candidate.expectedSha256)
+        if(candidate.descriptor){
+            require(candidate.expectedSha256!=null)
+            val prepared=BranchSpecialProviderLoader.prepare(candidate.draft.sourceUrl,decode(bytes))
+            require(prepared.draft.format==candidate.draft.format&&prepared.draft.type==candidate.draft.type&&
+                prepared.draft.website==candidate.draft.website)
+            return prepared
+        }
+        return if(candidate.embedded!=null)''')
+    engine=core/'BranchUniversalEngine.kt'
+    change(engine,'downloadRepositoryBytes(BranchDirectJsImport.source(url),BranchDirectJsImport.MAX_SOURCE,active)',
+        'downloadRepositoryBytes(BranchRepositoryImport.source(url),BranchDirectJsImport.MAX_SOURCE,active)')
+    router=core/'BranchSignedCatalogRouter.kt'
+    change(router,'access.format.importFormat?.label?:when(access.format)',
+        'access.format.importFormat?.label?:BranchAuthorizedHttpBridge.label(access.format)?:when(access.format)')
+    change(router,'''                        val urls=raw.mapNotNull{x->allowedUrl(if(x is Map<*,*>)x["url"]else x,lease)}.distinct()
+                        payload=mapOf("streams" to urls.map{mapOf("name" to "Branch · ${scope.provider}","title" to t.name,"url" to it)})''','''                        val streams=raw.mapNotNull{x->
+                            val fields=x as? Map<*,*>
+                            val url=allowedUrl(if(fields!=null)fields["url"]else x,lease)?:return@mapNotNull null
+                            // Only bounded display text and approved subtitle origins. Never forward arbitrary headers.
+                            buildMap<String,Any>{
+                                val provider=BranchAuthorizedHttpBridge.label(access.format)?:"Branch · ${scope.provider}"
+                                put("name",safeText(fields?.get("name"),256)?:provider)
+                                put("title",safeText(fields?.get("title"),256)?:t.name)
+                                put("url",url)
+                                safeText(fields?.get("description"),1024)?.let{put("description",it)}
+                                val subtitles=(fields?.get("subtitles") as? List<*>)?.take(20).orEmpty().mapNotNull subtitle@{sub->
+                                    val entry=sub as? Map<*,*>?:return@subtitle null
+                                    val link=allowedUrl(entry["url"],lease)?:return@subtitle null
+                                    val lang=safeText(entry["lang"],32)?:return@subtitle null
+                                    mapOf("id" to PersonalUrl.key(link),"url" to link,"lang" to lang)
+                                }.distinctBy{it["url"] to it["lang"]}
+                                if(subtitles.isNotEmpty())put("subtitles",subtitles)
+                            }
+                        }.distinctBy{it["url"]}
+                        payload=mapOf("streams" to streams)''')
+    # Existing source selection filters and store identify the bridge, not a native plugin runtime.
+    origins=app/'features/streams/BranchGenesisSources.kt'
+    change(origins,'        "luna", "luna-js" -> "Luna"','        "luna", "luna-js", "luna-http" -> "Luna"')
+    change(origins,'        "cloudstream", "cloudstream-cs3" -> "CloudStream"','        "cloudstream", "cloudstream-cs3", "cloudstream-http" -> "CloudStream"')
+    change(origins,'        "flixclusive" -> "Flixclusive"','        "flixclusive", "flixclusive-http" -> "Flixclusive"')
+    store=app/'features/addons/BranchExtensionStore.kt'
+    change(store,'                if (group in listOf("All","Vega","Miru","Seanime","Sora","Luna","Mangayomi JS","Branch")) {','''                if (group in listOf("All","CloudStream","Flixclusive","Luna")) {
+                    OutlinedButton(onClick = {
+                        nativeImport = true; pluginImport = false; tab = "Import Source"
+                    }) { Text("Import authorized HTTP bridge") }
+                    Text("Requires a publisher-provided Branch JSON descriptor; native APK/CS3/FLX packages are not supported by this bridge.")
+                }
+                if (group in listOf("All","Vega","Miru","Seanime","Sora","Luna","Mangayomi JS","Branch")) {''')
+    change(store,'placeholder = "Explicit HTTPS repository JSON or JS file"','placeholder = "HTTPS provider index, JS file or bridge JSON"')
+    change(store,'''                            importUrl = pasted.url
+                            importFormat = pasted.format
+                            pluginImport = pasted.plugin
+                            repositoryInput = if (pasted.plugin) pasted.url else ""
+                            tab = "Import Source"
+                            message = ""''','''                            val bridgeDescriptor = group in listOf("CloudStream","Flixclusive","Luna") &&
+                                pasted.url.startsWith("https://",true) && pasted.url.endsWith(".json",true) &&
+                                !pasted.url.endsWith("/manifest.json",true)
+                            if (bridgeDescriptor) {
+                                nativeImport = true; pluginImport = false
+                                nativeRepositoryInput = pasted.url
+                                tab = "Import Source"
+                                openNativeRepository(pasted.url,selectSingle = true)
+                            } else {
+                                nativeImport = false
+                                importUrl = pasted.url
+                                importFormat = pasted.format
+                                pluginImport = pasted.plugin
+                                repositoryInput = if (pasted.plugin) pasted.url else ""
+                                tab = "Import Source"
+                                message = ""
+                            }''')
+    sourceTests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/BranchGenesisSourcesTest.kt'
+    change(sourceTests,'        assertEquals("Syncler Kosmos", BranchGenesisSources.formatName("syncler-kosmos"))','''        assertEquals("Syncler Kosmos", BranchGenesisSources.formatName("syncler-kosmos"))
+        assertEquals("CloudStream", BranchGenesisSources.formatName("cloudstream-http"))
+        assertEquals("Flixclusive", BranchGenesisSources.formatName("flixclusive-http"))
+        assertEquals("Luna", BranchGenesisSources.formatName("luna-http"))''')
+    # Pure host-side engine tests, no external API or Android account required.
+    gradle=m/'branchEngine/build.gradle.kts'
+    change(gradle,'    compileOnly(files("libs/quickjs-api.jar"))','    compileOnly(files("libs/quickjs-api.jar"))\n    testImplementation("junit:junit:4.13.2")')
+    tests=m/'branchEngine/src/test/java/com/nuvio/tv/core/universal'
+    tests.mkdir(parents=True,exist_ok=True)
+    (tests/'BranchAuthorizedHttpBridgeTest.kt').write_text('''package com.nuvio.tv.core.universal
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Test
+
+class BranchAuthorizedHttpBridgeTest {
+    private val indexUrl="https://example.invalid/repo/index.json"
+    private val descriptorUrl="https://example.invalid/repo/source.json"
+    private fun descriptor(format:String) = """{
+        "schema":"branch.loader.v1","name":"Test provider","website":"https://api.example.invalid",
+        "type":"movie","format":"$format","mediaOrigins":["https://media.example.invalid"],
+        "routes":{"CATALOG":"https://api.example.invalid/catalog","SEARCH":"https://api.example.invalid/search",
+          "STREAM":"https://api.example.invalid/stream","META":"https://api.example.invalid/meta"}
+    }""".trimIndent()
+
+    @Test fun allBridgeFormatsUseRealExtensionAdapterPlan() {
+        val registry=BranchRuntimeRegistry(false)
+        for(format in BranchAuthorizedHttpBridge.formats){
+            val prepared=BranchSpecialProviderLoader.prepare(descriptorUrl,descriptor(format.key))
+            val manifest=prepared.manifest
+            assertEquals(format,manifest.format)
+            assertEquals(BranchRuntimeComponent.HTTP_JSON,manifest.runtime)
+            assertTrue(BranchExtensionModule.valid(manifest,prepared.artifact))
+            assertNotNull(BranchProviderPackage.canonical(manifest))
+            val plan=BranchProviderAdapterRegistry.plan(registry,manifest,prepared.artifact,manifest.origins.toSet(),manifest.operations)
+            assertEquals(BranchProviderAdapter.EXTENSION,plan?.adapter)
+            assertEquals(listOf("movie"),plan?.catalogTypes)
+            assertTrue(BranchOriginPolicy(manifest.origins).permits("https://media.example.invalid/sintel.mp4"))
+            assertFalse(BranchOriginPolicy(manifest.origins).permits("https://unapproved.example.invalid/media"))
+        }
+    }
+
+    @Test fun repositoryIndexChecksDescriptorHashAndIdentity() {
+        val bytes=descriptor("cloudstream-http").toByteArray(Charsets.UTF_8)
+        val hash=BranchProviderPackage.sha256(bytes)
+        val index="""{"branchRepository":1,"providers":[{"name":"Test provider","format":"cloudstream-http",
+            "descriptorUrl":"source.json","website":"https://api.example.invalid","type":"movie","sha256":"$hash"}]}"""
+        val candidate=BranchRepositoryImport.discover(1,indexUrl,index.toByteArray()).candidates.single()
+        assertEquals(BranchNativeFormat.CLOUDSTREAM_HTTP,BranchRepositoryImport.prepare(candidate){
+            assertEquals(descriptorUrl,it)
+            bytes
+        }.manifest.format)
+        assertTrue(runCatching{BranchRepositoryImport.prepare(candidate){descriptor("luna-http").toByteArray()}}.isFailure)
+    }
+
+    @Test fun changedMediaGrantProducesSeparateReviewedIdentity() {
+        val original=BranchSpecialProviderLoader.prepare(descriptorUrl,descriptor("luna-http"))
+        val changed=BranchSpecialProviderLoader.prepare(descriptorUrl,descriptor("luna-http")
+            .replace("https://media.example.invalid","https://cdn.example.invalid"))
+        assertEquals(original.manifest.artifactSha256,changed.manifest.artifactSha256)
+        assertTrue(original.manifest.providerId!=changed.manifest.providerId)
+    }
+
+    @Test fun refusesCrossOriginRoutesAndMissingOperations() {
+        val bad=descriptor("luna-http").replace("https://api.example.invalid/stream","https://other.example.invalid/stream")
+        assertTrue(runCatching{BranchSpecialProviderLoader.prepare(descriptorUrl,bad)}.isFailure)
+        val series=descriptor("luna-http").replace("movie","series")
+        assertTrue(runCatching{BranchSpecialProviderLoader.prepare(descriptorUrl,series)}.isFailure)
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -3878,7 +4125,8 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_playback(m)
     integrate_genesis_recovery(m)
     integrate_genesis_network(m)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
+    integrate_genesis_provider_bridges(m)
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge, ranked playback recovery and network budget, CloudStream/Flixclusive/Luna author-provided HTTP bridge routes; Android compile, native ecosystem runtime coverage, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
