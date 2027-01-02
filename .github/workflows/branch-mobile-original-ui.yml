@@ -9,7 +9,7 @@ on:
         description: 'Audit pinned original UI or compile the integrated port'
         type: choice
         options: [audit, build, direct-verify]
-        default: audit
+        default: direct-verify
       publish:
         description: 'Publish only after UI/device review and permanent APK signing'
         type: boolean
