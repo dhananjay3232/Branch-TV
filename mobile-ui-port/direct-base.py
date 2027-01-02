@@ -648,6 +648,26 @@ internal data class BranchStoreEntry(
     val configure: Boolean = false,
 )
 
+internal data class BranchStoreImportTarget(val url: String, val format: String = "", val plugin: Boolean = false)
+
+internal fun branchStoreImportTarget(
+    input: String,
+    ecosystem: String,
+    formats: List<Pair<String, String>>,
+    pluginsEnabled: Boolean,
+): BranchStoreImportTarget? {
+    val url = input.trim()
+    if (url.any { it.isWhitespace() } ||
+        listOf("https://", "http://", "stremio://").none { url.startsWith(it, ignoreCase = true) && url.length > it.length }) return null
+    // The existing import form still validates the URL, format and consent.
+    // Choose a native format only if the selected app maps to exactly one supported format.
+    if (ecosystem == "Nuvio" && pluginsEnabled) return BranchStoreImportTarget(url, plugin = true)
+    val format = if (ecosystem !in listOf("All", "Branch", "Nuvio", "Stremio")) {
+        formats.filter { BranchGenesisSources.formatName(it.first) == ecosystem }.singleOrNull()?.first.orEmpty()
+    } else ""
+    return BranchStoreImportTarget(url, format)
+}
+
 private val bundledSources = listOf(BranchStoreEntry(
     title = "Cinemeta", url = "https://v3-cinemeta.strem.io/manifest.json",
     ecosystem = "Stremio", categories = listOf("Catalogs", "Metadata"),
@@ -843,21 +863,33 @@ private fun BranchExtensionStore() {
         if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodyMedium)
         when (tab) {
             "Store" -> {
-                NuvioInputField(value = query, onValueChange = { query = it; pageSize = 24 }, placeholder = "Search extensions, repositories")
+                NuvioInputField(value = query, onValueChange = { query = it; pageSize = 24 }, placeholder = "Search extensions or paste a source link")
+                val pasted = branchStoreImportTarget(query, group, formats, AppFeaturePolicy.pluginsEnabled)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(enabled = !discoveryBusy, onClick = { discover() }) { Text(if (discoveryBusy) "Searching…" else "Refresh sources") }
-                    OutlinedButton(enabled = !discoveryBusy && query.isNotBlank(), onClick = {
-                        discoveryBusy = true
-                        scope.launch {
-                            try { github = BranchSourceDiscovery.githubSearch(query); group = "All"; category = "All"
-                                // Results are matched by the GitHub search, not by the local title.
-                                query = ""; message = "Found ${github.size} matching GitHub manifests"
+                    OutlinedButton(enabled = pasted != null || (!discoveryBusy && query.isNotBlank()), onClick = {
+                        if (pasted != null) {
+                            importUrl = pasted.url
+                            importFormat = pasted.format
+                            pluginImport = pasted.plugin
+                            repositoryInput = if (pasted.plugin) pasted.url else ""
+                            tab = "Import Source"
+                            message = ""
+                        } else {
+                            val search = query
+                            discoveryBusy = true
+                            scope.launch {
+                                try { github = BranchSourceDiscovery.githubSearch(search); group = "All"; category = "All"
+                                    // Results are matched by the GitHub search, not by the local title.
+                                    if (query == search) query = ""
+                                    message = "Found ${github.size} matching GitHub manifests"
+                                }
+                                catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { message = "GitHub search failed or query is invalid" }
+                                finally { discoveryBusy = false }
                             }
-                            catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { message = "GitHub search failed or query is invalid" }
-                            finally { discoveryBusy = false }
                         }
-                    }) { Text("Search GitHub") }
+                    }) { Text(if (pasted != null) "Import link" else "Search GitHub") }
                 }
                 Text("Applications", style = MaterialTheme.typography.titleMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1149,6 +1181,19 @@ import kotlin.test.assertTrue
 import kotlin.test.assertFails
 
 class BranchSourceDiscoveryTest {
+    @Test fun pastedLinksReuseExistingImportWithoutGuessingUnknownFormats() {
+        val url = "https://example.invalid/manifest.json"
+        val formats = listOf("miru-js" to "Miru", "mangayomi-js" to "Mangayomi JS")
+        assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(" $url ", "All", formats, true))
+        assertEquals(BranchStoreImportTarget(url, "miru-js"), branchStoreImportTarget(url, "Miru", formats, true))
+        assertEquals(BranchStoreImportTarget(url, plugin = true), branchStoreImportTarget(url, "Nuvio", formats, true))
+        assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(url, "CloudStream", formats, true))
+        assertEquals(BranchStoreImportTarget(url), branchStoreImportTarget(url, "Nuvio", formats, false))
+        assertEquals(BranchStoreImportTarget("stremio://example.invalid/manifest.json"), branchStoreImportTarget("stremio://example.invalid/manifest.json", "Stremio", formats, true))
+        assertEquals(null, branchStoreImportTarget("Miru extension", "Miru", formats, true))
+        assertEquals(null, branchStoreImportTarget("https://", "Miru", formats, true))
+    }
+
     @Test fun directoryDeduplicatesAndCategorizes() {
         val entry = """{"transportUrl":"https://example.org/manifest.json","manifest":{"name":"Example","version":"1.0","resources":["catalog",{"name":"meta"}]}}"""
         val results = BranchSourceDiscovery.parseDirectory("[$entry,$entry]")
