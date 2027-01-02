@@ -730,17 +730,28 @@ internal object BranchSourceDiscovery {
 
     // Only known manifest locations in repositories the user searches. No
     // repository executable is run and no access token is accepted.
+    internal fun githubRepoName(input: String): String? {
+        val name = Regex("https://github[.]com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/?", RegexOption.IGNORE_CASE)
+            .matchEntire(input.trim())?.groupValues?.get(1)?.removeSuffix(".git") ?: return null
+        return name.takeIf { it.substringAfter('/') !in listOf("", ".", "..") }
+    }
+
     suspend fun githubSearch(query: String): List<BranchStoreEntry> {
         val clean = query.trim()
-        require(clean.length in 2..80 && clean.matches(Regex("[A-Za-z0-9 ._-]+"))) {
-            "Use letters, numbers, spaces, dots, underscores or hyphens"
+        val exact = githubRepoName(clean)
+        val endpoint = if (exact != null) "https://api.github.com/repos/$exact" else {
+            require(clean.length in 2..80 && clean.matches(Regex("[A-Za-z0-9 ._-]+"))) {
+                "Use a GitHub repository link or letters, numbers, spaces, dots, underscores or hyphens"
+            }
+            val search = clean.replace(" ", "+")
+            "https://api.github.com/search/repositories?q=$search&per_page=10"
         }
-        val search = clean.replace(" ", "+")
-        val text = httpRequestRaw("GET",
-            "https://api.github.com/search/repositories?q=$search&per_page=10",
-            mapOf("Accept" to "application/vnd.github+json", "User-Agent" to "Branch-Mobile"), "")
+        val text = httpRequestRaw("GET", endpoint,
+            mapOf("Accept" to "application/vnd.github+json", "User-Agent" to "Branch-Mobile"), "",
+            followRedirects = false, maxResponseBodyBytes = 2_000_000)
         require(text.status in 200..299) { "GitHub search unavailable (${text.status})" }
-        val items = arr(obj(Json.parseToJsonElement(text.body))?.get("items"))
+        val data = Json.parseToJsonElement(text.body)
+        val items = if (exact != null) listOf(data) else arr(obj(data)?.get("items"))
         val results = mutableListOf<BranchStoreEntry>()
         for (item in items.take(10)) {
             val repo = obj(item) ?: continue
@@ -864,7 +875,9 @@ private fun BranchExtensionStore() {
         when (tab) {
             "Store" -> {
                 NuvioInputField(value = query, onValueChange = { query = it; pageSize = 24 }, placeholder = "Search extensions or paste a source link")
-                val pasted = branchStoreImportTarget(query, group, formats, AppFeaturePolicy.pluginsEnabled)
+                val exactRepo = BranchSourceDiscovery.githubRepoName(query)
+                    ?.takeIf { group in listOf("All", "Stremio", "Nuvio") }
+                val pasted = if (exactRepo == null) branchStoreImportTarget(query, group, formats, AppFeaturePolicy.pluginsEnabled) else null
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(enabled = !discoveryBusy, onClick = { discover() }) { Text(if (discoveryBusy) "Searching…" else "Refresh sources") }
                     OutlinedButton(enabled = pasted != null || (!discoveryBusy && query.isNotBlank()), onClick = {
@@ -882,14 +895,16 @@ private fun BranchExtensionStore() {
                                 try { github = BranchSourceDiscovery.githubSearch(search); group = "All"; category = "All"
                                     // Results are matched by the GitHub search, not by the local title.
                                     if (query == search) query = ""
-                                    message = "Found ${github.size} matching GitHub manifests"
+                                    message = if (exactRepo != null && github.isEmpty())
+                                        "No supported root manifest found. Import the publisher's source descriptor in Import Source."
+                                    else "Found ${github.size} matching GitHub manifests"
                                 }
                                 catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { message = "GitHub search failed or query is invalid" }
                                 finally { discoveryBusy = false }
                             }
                         }
-                    }) { Text(if (pasted != null) "Import link" else "Search GitHub") }
+                    }) { Text(when { pasted != null -> "Import link"; exactRepo != null -> "Find repository"; else -> "Search GitHub" }) }
                 }
                 Text("Applications", style = MaterialTheme.typography.titleMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1181,6 +1196,15 @@ import kotlin.test.assertTrue
 import kotlin.test.assertFails
 
 class BranchSourceDiscoveryTest {
+    @Test fun githubRepositoryLinksResolveExactOwnerAndRepository() {
+        assertEquals("owner/repo", BranchSourceDiscovery.githubRepoName("https://github.com/owner/repo.git"))
+        assertEquals("owner/repo", BranchSourceDiscovery.githubRepoName(" https://github.com/owner/repo/ "))
+        assertEquals(null, BranchSourceDiscovery.githubRepoName("https://github.com.example.invalid/owner/repo"))
+        assertEquals(null, BranchSourceDiscovery.githubRepoName("https://github.com/owner/repo/blob/main/manifest.json"))
+        assertEquals(null, BranchSourceDiscovery.githubRepoName("https://github.com/owner/.."))
+        assertEquals(null, BranchSourceDiscovery.githubRepoName("https://github.com/owner/repo?token=secret"))
+    }
+
     @Test fun pastedLinksReuseExistingImportWithoutGuessingUnknownFormats() {
         val url = "https://example.invalid/manifest.json"
         val formats = listOf("miru-js" to "Miru", "mangayomi-js" to "Mangayomi JS")
