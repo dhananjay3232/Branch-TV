@@ -1584,7 +1584,28 @@ private val bundledSources = listOf''')
                     if (preview.candidates.isEmpty()) item { Text("No supported provider metadata found") }
                 }
             },
-            confirmButton = { TextButton(onClick = { nativeRepository = null; cancelBranchSigned() }) { Text("Close") } })
+            confirmButton = { TextButton(onClick = { nativeRepository = null; cancelBranchSigned() }) { Text("Close") } },
+            dismissButton = if (preview.candidates.size > 1) {
+                {
+                    TextButton(enabled = !installBusy, onClick = {
+                        nativeRepository = null; installBusy = true
+                        scope.launch {
+                            var registered = 0
+                            try {
+                                for (candidate in preview.candidates) {
+                                    val review = runCatching { prepareBranchCandidate(preview.token, candidate.index) }.getOrNull() ?: continue
+                                    val res = runCatching { approveBranchSigned(review.token, false) }.getOrNull()
+                                    if (res is AddAddonResult.Success) registered++
+                                }
+                                message = "Registered $registered of ${preview.candidates.size} provider(s)"
+                            } finally {
+                                cancelBranchSigned()
+                                installBusy = false
+                            }
+                        }
+                    }) { Text("Register All (${preview.candidates.size})") }
+                }
+            } else null)
     }
     nativeReview?.let { candidate ->
         var allowUpdates by remember(candidate.token) { mutableStateOf(false) }
@@ -2451,6 +2472,9 @@ internal object BranchGenesisSources {
         return result
     }
 
+    fun summary(state: StreamsUiState): String =
+        counts(state).entries.filter { it.value > 0 }.joinToString(" · ") { "${it.key}: ${it.value}" }
+
     fun select(state: StreamsUiState, app: String?): StreamsUiState {
         if (app == null) return state
         val subset = state.groups.filter { origin(state, it) == app }
@@ -2532,6 +2556,17 @@ internal object BranchGenesisSources {
                                     },
                                     label = { Text((app ?: "All Apps") + " · " + number) },
                                 )
+                            }
+                            if (activeApp != null || scoped.selectedFilter != null) {
+                                item {
+                                    androidx.compose.material3.AssistChip(
+                                        onClick = {
+                                            StreamsRepository.selectFilter(null)
+                                            chosenApp = null
+                                        },
+                                        label = { Text("Reset") },
+                                    )
+                                }
                             }
                         }
                     }
@@ -2919,7 +2954,19 @@ def integrate_genesis_origins(m):
         assertEquals("Syncler Express", BranchGenesisSources.formatName("syncler"))
         assertEquals("Syncler Kosmos", BranchGenesisSources.formatName("syncler-kosmos"))
         assertEquals("Branch", BranchGenesisSources.formatName("branch-dart"))
+        assertEquals("CloudStream", BranchGenesisSources.formatName("cloudstream-native"))
+        assertEquals("Flixclusive", BranchGenesisSources.formatName("flixclusive-native"))
         assertEquals("Stremio", BranchGenesisSources.addonOrigin("https://example.invalid/manifest.json"))
+    }
+
+    @Test fun summaryFormatsNonEmptyOrigins() {
+        val a = StreamItem(addonId = "a", addonName = "CS", sourceName = "S1")
+        val b = StreamItem(addonId = "b", addonName = "FX", sourceName = "S2")
+        val state = StreamsUiState(
+            groups = listOf(AddonStreamGroup("CS", "a", listOf(a)), AddonStreamGroup("FX", "b", listOf(b))),
+            branchOrigins = mapOf("a" to "CloudStream", "b" to "Flixclusive"),
+        )
+        assertEquals("CloudStream: 1 · Flixclusive: 1", BranchGenesisSources.summary(state))
     }
 
     @Test fun publicTitlesOnly() {''')
@@ -3366,14 +3413,21 @@ internal const val BRANCH_BUFFER_TIMEOUT_MS = 20_000L
 
 // Recovery in an active player only uses already-resolved HTTP media. No external intents,
 // torrent consent, server-session creation or new provider fetch is triggered by a stall.
-internal fun branchDirectRecoveryCandidates(currentUrl: String, candidates: List<StreamItem>): List<StreamItem> =
-    candidates.asSequence().filter { stream ->
+internal fun branchDirectRecoveryCandidates(currentUrl: String, candidates: List<StreamItem>): List<StreamItem> {
+    val currentHost = currentUrl.substringAfter("://", "").substringBefore('/').lowercase()
+    val eligible = candidates.asSequence().filter { stream ->
         val url = stream.playableDirectUrl
         url != null && url != currentUrl &&
             (url.startsWith("https://", true) || url.startsWith("http://", true)) &&
             !stream.shouldOpenExternally && !stream.needsUsenetPreparation &&
             stream.serverTarget == null && !stream.needsLocalDebridResolve
-    }.distinctBy { it.playableDirectUrl }.take(BRANCH_MAX_RECOVERY_SOURCES).toList()
+    }.distinctBy { it.playableDirectUrl }.toList()
+    val (otherHosts, sameHost) = eligible.partition {
+        val h = it.playableDirectUrl.orEmpty().substringAfter("://", "").substringBefore('/').lowercase()
+        currentHost.isNotEmpty() && h.isNotEmpty() && h != currentHost
+    }
+    return (otherHosts + sameHost).take(BRANCH_MAX_RECOVERY_SOURCES)
+}
 
 internal fun PlayerScreenRuntime.tryBranchRecoveryAfterError(): Boolean {
     if (branchRecoveryCandidates.isEmpty() || !shouldPlay || isNetworkOffline()) return false
@@ -3389,6 +3443,7 @@ internal fun PlayerScreenRuntime.tryBranchRecoveryAfterError(): Boolean {
     branchRecoveryCandidates = remaining.drop(1)
     removeFailedStreamFromCache()
     errorMessage = null
+    com.nuvio.app.core.ui.NuvioToastController.show("Switching source: ${next.addonName}")
     // Existing switch logic preserves playback position, request/response headers, subtitles and identity.
     playReplacementSource(next, url, videoId)
     return true
@@ -3455,6 +3510,13 @@ class BranchPlaybackRecoveryTest {
         val external = StreamItem(addonName = "Test", addonId = "test", externalUrl = "https://example.invalid/page")
         val torrent = stream("magnet:?xt=urn:btih:fake")
         assertEquals(emptyList(), branchDirectRecoveryCandidates("https://example.invalid/current", listOf(external, torrent)))
+    }
+
+    @Test fun prioritizesAlternateHostBeforeRetryingFailingHost() {
+        val current = "https://down.invalid/video.mp4"
+        val sameHost = stream("https://down.invalid/mirror.mp4")
+        val altHost = stream("https://backup.invalid/video.mp4")
+        assertEquals(listOf(altHost, sameHost), branchDirectRecoveryCandidates(current, listOf(sameHost, altHost)))
     }
 }
 ''',encoding='utf-8')
@@ -3841,11 +3903,23 @@ internal object BranchAuthorizedHttpBridge {
                                 put("title",safeText(fields?.get("title"),256)?:t.name)
                                 put("url",url)
                                 safeText(fields?.get("description"),1024)?.let{put("description",it)}
+                                val fmt=safeText(fields?.get("format"),16)
+                                val audio=safeText(fields?.get("audio"),32)
+                                if(fmt!=null || audio!=null){
+                                    put("behaviorHints",buildMap<String,Any>{
+                                        put("bingeGroup","branch-${scope.provider}-${fmt?:"video"}")
+                                        if(fmt in setOf("hls","dash"))put("notWebReady",true)
+                                        audio?.let{put("audioLang",it)}
+                                    })
+                                }
                                 val subtitles=(fields?.get("subtitles") as? List<*>)?.take(20).orEmpty().mapNotNull subtitle@{sub->
                                     val entry=sub as? Map<*,*>?:return@subtitle null
                                     val link=allowedUrl(entry["url"],lease)?:return@subtitle null
                                     val lang=safeText(entry["lang"],32)?:return@subtitle null
-                                    mapOf("id" to PersonalUrl.key(link),"url" to link,"lang" to lang)
+                                    buildMap<String,Any>{
+                                        put("id",PersonalUrl.key(link));put("url",link);put("lang",lang)
+                                        safeText(entry["label"],64)?.let{put("label",it)}
+                                    }
                                 }.distinctBy{it["url"] to it["lang"]}
                                 if(subtitles.isNotEmpty())put("subtitles",subtitles)
                             }
@@ -3991,6 +4065,1737 @@ def integrate_genesis_native_inspection(m):
             confirmButton = { TextButton(onClick = { nativeInspection = null }) { Text("Done") } })
     }
     review?.let { entry ->''')
+
+
+def integrate_genesis_native_sdk_runtime(m):
+    """Integrate isolated Android Native SDK runtime, CloudStream/Flixclusive shims, and provider adapters."""
+    core=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal'
+    compat=m/'branchEngine/src/main/java'
+    tests=m/'branchEngine/src/test/java/com/nuvio/tv/core/universal'
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
+    ios=m/'composeApp/src/iosMain/kotlin/com/nuvio/app'
+
+    # 1. Register isolated native SDK formats and shared capability list
+    forms=core/'BranchUniversalCore.kt'
+    change(forms,'    CLOUDSTREAM_HTTP("cloudstream-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),','''    CLOUDSTREAM_NATIVE("cloudstream-native",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
+    FLIXCLUSIVE_NATIVE("flixclusive-native",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
+    CLOUDSTREAM_HTTP("cloudstream-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),''')
+
+    (core/'BranchAuthorizedNativeSdk.kt').write_text('''package com.nuvio.tv.core.universal
+
+internal object BranchAuthorizedNativeSdk {
+    val formats = setOf(BranchNativeFormat.CLOUDSTREAM_NATIVE, BranchNativeFormat.FLIXCLUSIVE_NATIVE)
+
+    fun label(format: BranchNativeFormat): String? = when (format) {
+        BranchNativeFormat.CLOUDSTREAM_NATIVE -> "CloudStream Native SDK (Isolated)"
+        BranchNativeFormat.FLIXCLUSIVE_NATIVE -> "Flixclusive Native SDK (Isolated)"
+        else -> null
+    }
+
+    fun ecosystem(format: BranchNativeFormat): String? = when (format) {
+        BranchNativeFormat.CLOUDSTREAM_NATIVE -> "cloudstream"
+        BranchNativeFormat.FLIXCLUSIVE_NATIVE -> "flixclusive"
+        else -> null
+    }
+}
+''',encoding='utf-8')
+
+    # 2. Extend BranchExtensionModule to validate and plan BRANCH-NATIVE-SDK-1 descriptors
+    extension=core/'BranchExtensionRuntime.kt'
+    change(extension,'        data class Stremio(val base:String,val catalog:String,val search:Boolean,val skip:Boolean):Adapter','''        data class Stremio(val base:String,val catalog:String,val search:Boolean,val skip:Boolean):Adapter
+        data class NativeSdk(val ecosystem:String,val entrypoint:String,val sha256:String,val origins:List<String>,val type:String):Adapter''')
+    change(extension,'            is Adapter.Stremio->if(op in supported(type,a))a.base else null','''            is Adapter.Stremio->if(op in supported(type,a))a.base else null
+            is Adapter.NativeSdk->if(op in nativeOps(type))a.origins.firstOrNull() else null''')
+    change(extension,'        fun origins()=adapters.flatMap{(_,a)->when(a){is Adapter.Rest->a.routes.values;is Adapter.Stremio->listOf(a.base)}}.map{BranchOriginPolicy.origin(BranchOriginPolicy.http(it))}.toSet()','        fun origins()=adapters.flatMap{(_,a)->when(a){is Adapter.Rest->a.routes.values;is Adapter.Stremio->listOf(a.base);is Adapter.NativeSdk->a.origins}}.map{BranchOriginPolicy.origin(BranchOriginPolicy.http(it))}.toSet()')
+    change(extension,'        val operations get()=adapters.flatMap{(t,a)->when(a){is Adapter.Rest->a.routes.keys;is Adapter.Stremio->supported(t,a)}}.toSet()','        val operations get()=adapters.flatMap{(t,a)->when(a){is Adapter.Rest->a.routes.keys;is Adapter.Stremio->supported(t,a);is Adapter.NativeSdk->nativeOps(t)}}.toSet()')
+    change(extension,'    private fun supported(type:String,a:Adapter.Stremio)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.META,BranchProviderOperation.STREAM)+','''    private fun nativeOps(type:String)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.SEARCH,BranchProviderOperation.META,BranchProviderOperation.STREAM)+
+        (if(type=="series")setOf(BranchProviderOperation.EPISODES)else emptySet())
+    private fun supported(type:String,a:Adapter.Stremio)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.META,BranchProviderOperation.STREAM)+''')
+    change(extension,'        require(lines.first()==HEADER&&lines.size in 2..21)','''        if(lines.first()=="BRANCH-NATIVE-SDK-1"){
+            require(lines.size in 5..16)
+            var ecosystem="";var entrypoint="";var sha256=""
+            val origins=linkedSetOf<String>();val mediaTypes=linkedSetOf<String>()
+            for(line in lines.drop(1)){
+                val p=line.split('\\t');require(p.size==2)
+                when(p[0]){
+                    "ecosystem"->{require(ecosystem.isEmpty()&&p[1] in setOf("cloudstream","flixclusive"));ecosystem=p[1]}
+                    "entrypoint"->{require(entrypoint.isEmpty()&&p[1].length<=240&&p[1].matches(Regex("[A-Za-z_$][A-Za-z0-9_$]*(\\\\.[A-Za-z_$][A-Za-z0-9_$]*)+")));entrypoint=p[1]}
+                    "sha256"->{require(sha256.isEmpty()&&p[1].matches(Regex("[0-9a-f]{64}")));sha256=p[1]}
+                    "origin"->{val u=BranchOriginPolicy.http(p[1]);require(u.scheme=="https"&&p[1]==BranchOriginPolicy.origin(u)&&origins.size<8);origins.add(p[1])}
+                    "type"->{require(p[1] in setOf("movie","series"));mediaTypes.add(p[1])}
+                    else->error("Unknown native SDK descriptor field")
+                }
+            }
+            require(ecosystem.isNotEmpty()&&entrypoint.isNotEmpty()&&sha256.isNotEmpty()&&origins.isNotEmpty()&&mediaTypes.isNotEmpty())
+            val sdk=Adapter.NativeSdk(ecosystem,entrypoint,sha256,origins.toList(),"")
+            return Module(mediaTypes.associateWith{t->sdk.copy(type=t)})
+        }
+        require(lines.first()==HEADER&&lines.size in 2..21)''')
+    change(extension,'        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false','''        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false
+        if(m.format in BranchAuthorizedNativeSdk.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.NativeSdk})return false''')
+
+    # 3. Bounded IPC wire protocol for Isolated Native SDK worker (Java for standalone unit verification + Kotlin interop)
+    (core/'BranchIsolatedNativeSdkWire.java').write_text('''package com.nuvio.tv.core.universal;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+
+/** Bounded binary IPC framing for the isolated native SDK worker process. */
+public final class BranchIsolatedNativeSdkWire {
+    public static final int MAX_PACKAGE = BranchNativePackageInventory.MAX_PACKAGE;
+    public static final int MAX_START = MAX_PACKAGE + 8192;
+    public static final int MAX_FETCH = 65536;
+    public static final int MAX_REPLY = 4 * 1024 * 1024;
+    public static final int MAX_RESULT = 2 * 1024 * 1024;
+    private static final int MAGIC = 0x424E5331; // BNS1
+
+    public static final class Start {
+        public final UUID id;
+        public final String ecosystem, entrypoint, operation, type, query, ref, episode;
+        public final int page;
+        public final byte[] packageBytes;
+        public Start(UUID id, String ecosystem, String entrypoint, String operation, String type,
+                String query, String ref, String episode, int page, byte[] packageBytes) {
+            this.id = id; this.ecosystem = ecosystem; this.entrypoint = entrypoint;
+            this.operation = operation; this.type = type; this.query = query;
+            this.ref = ref; this.episode = episode; this.page = page; this.packageBytes = packageBytes;
+        }
+    }
+
+    public static final class Fetch {
+        public final UUID id;
+        public final int seq;
+        public final String url, method, body;
+        public final Map<String, String> headers;
+        public Fetch(UUID id, int seq, String url, String method, Map<String, String> headers, String body) {
+            this.id = id; this.seq = seq; this.url = url; this.method = method;
+            this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            this.body = body;
+        }
+    }
+
+    public static final class Reply {
+        public final UUID id;
+        public final int seq, status;
+        public final String url;
+        public final Map<String, String> headers;
+        public final byte[] body;
+        public Reply(UUID id, int seq, int status, String url, Map<String, String> headers, byte[] body) {
+            this.id = id; this.seq = seq; this.status = status; this.url = url;
+            this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            this.body = body;
+        }
+    }
+
+    public static final class Result {
+        public final UUID id;
+        public final boolean ok;
+        public final String payloadJson, error;
+        public Result(UUID id, boolean ok, String payloadJson, String error) {
+            this.id = id; this.ok = ok; this.payloadJson = payloadJson; this.error = error;
+        }
+    }
+
+    public static byte[] encodeStart(Start s) throws IOException {
+        if (s.packageBytes == null || s.packageBytes.length == 0 || s.packageBytes.length > MAX_PACKAGE)
+            throw new IOException("Package size out of range");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (DataOutputStream d = new DataOutputStream(out)) {
+            d.writeInt(MAGIC); d.writeByte(1);
+            d.writeLong(s.id.getMostSignificantBits()); d.writeLong(s.id.getLeastSignificantBits());
+            writeStr(d, s.ecosystem, 32); writeStr(d, s.entrypoint, 240);
+            writeStr(d, s.operation, 32); writeStr(d, s.type, 16);
+            writeStr(d, s.query, 256); writeStr(d, s.ref, 2048);
+            writeStr(d, s.episode, 2048); d.writeInt(s.page);
+            d.writeInt(s.packageBytes.length); d.write(s.packageBytes);
+        }
+        byte[] bytes = out.toByteArray();
+        if (bytes.length > MAX_START) throw new IOException("Start frame too large");
+        return bytes;
+    }
+
+    public static Start decodeStart(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length > MAX_START) throw new IOException("Invalid start frame");
+        try (DataInputStream d = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (d.readInt() != MAGIC || d.readByte() != 1) throw new IOException("Bad start header");
+            UUID id = new UUID(d.readLong(), d.readLong());
+            String eco = readStr(d, 32), entry = readStr(d, 240), op = readStr(d, 32), type = readStr(d, 16);
+            String query = readStr(d, 256), ref = readStr(d, 2048), ep = readStr(d, 2048);
+            int page = d.readInt();
+            int len = d.readInt();
+            if (len <= 0 || len > MAX_PACKAGE || len > d.available()) throw new IOException("Invalid package length");
+            byte[] pkg = new byte[len]; d.readFully(pkg);
+            if (d.read() != -1) throw new IOException("Trailing start bytes");
+            return new Start(id, eco, entry, op, type, query, ref, ep, page, pkg);
+        }
+    }
+
+    public static byte[] encodeFetch(Fetch f) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (DataOutputStream d = new DataOutputStream(out)) {
+            d.writeInt(MAGIC); d.writeByte(2);
+            d.writeLong(f.id.getMostSignificantBits()); d.writeLong(f.id.getLeastSignificantBits());
+            d.writeInt(f.seq); writeStr(d, f.url, 4096); writeStr(d, f.method, 16);
+            if (f.headers.size() > 32) throw new IOException("Too many headers");
+            d.writeInt(f.headers.size());
+            for (Map.Entry<String, String> e : f.headers.entrySet()) {
+                writeStr(d, e.getKey(), 128); writeStr(d, e.getValue(), 2048);
+            }
+            writeStr(d, f.body == null ? "" : f.body, 32768);
+        }
+        byte[] bytes = out.toByteArray();
+        if (bytes.length > MAX_FETCH) throw new IOException("Fetch frame too large");
+        return bytes;
+    }
+
+    public static Fetch decodeFetch(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length > MAX_FETCH) throw new IOException("Invalid fetch frame");
+        try (DataInputStream d = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (d.readInt() != MAGIC || d.readByte() != 2) throw new IOException("Bad fetch header");
+            UUID id = new UUID(d.readLong(), d.readLong());
+            int seq = d.readInt();
+            String url = readStr(d, 4096), method = readStr(d, 16);
+            int hc = d.readInt();
+            if (hc < 0 || hc > 32) throw new IOException("Invalid header count");
+            Map<String, String> headers = new LinkedHashMap<>();
+            for (int i = 0; i < hc; i++) headers.put(readStr(d, 128), readStr(d, 2048));
+            String body = readStr(d, 32768);
+            if (d.read() != -1) throw new IOException("Trailing fetch bytes");
+            return new Fetch(id, seq, url, method, headers, body.isEmpty() ? null : body);
+        }
+    }
+
+    public static byte[] encodeReply(Reply r) throws IOException {
+        if (r.body == null || r.body.length > MAX_REPLY) throw new IOException("Reply body too large");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (DataOutputStream d = new DataOutputStream(out)) {
+            d.writeInt(MAGIC); d.writeByte(3);
+            d.writeLong(r.id.getMostSignificantBits()); d.writeLong(r.id.getLeastSignificantBits());
+            d.writeInt(r.seq); d.writeInt(r.status); writeStr(d, r.url, 4096);
+            if (r.headers.size() > 64) throw new IOException("Too many reply headers");
+            d.writeInt(r.headers.size());
+            for (Map.Entry<String, String> e : r.headers.entrySet()) {
+                writeStr(d, e.getKey(), 128); writeStr(d, e.getValue(), 2048);
+            }
+            d.writeInt(r.body.length); d.write(r.body);
+        }
+        return out.toByteArray();
+    }
+
+    public static Reply decodeReply(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length > MAX_REPLY + 65536) throw new IOException("Invalid reply frame");
+        try (DataInputStream d = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (d.readInt() != MAGIC || d.readByte() != 3) throw new IOException("Bad reply header");
+            UUID id = new UUID(d.readLong(), d.readLong());
+            int seq = d.readInt(), status = d.readInt();
+            String url = readStr(d, 4096);
+            int hc = d.readInt();
+            if (hc < 0 || hc > 64) throw new IOException("Invalid reply header count");
+            Map<String, String> headers = new LinkedHashMap<>();
+            for (int i = 0; i < hc; i++) headers.put(readStr(d, 128), readStr(d, 2048));
+            int len = d.readInt();
+            if (len < 0 || len > MAX_REPLY || len > d.available()) throw new IOException("Invalid reply body length");
+            byte[] body = new byte[len]; d.readFully(body);
+            if (d.read() != -1) throw new IOException("Trailing reply bytes");
+            return new Reply(id, seq, status, url, headers, body);
+        }
+    }
+
+    public static byte[] encodeResult(Result r) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (DataOutputStream d = new DataOutputStream(out)) {
+            d.writeInt(MAGIC); d.writeByte(4);
+            d.writeLong(r.id.getMostSignificantBits()); d.writeLong(r.id.getLeastSignificantBits());
+            d.writeBoolean(r.ok);
+            writeStr(d, r.payloadJson == null ? "" : r.payloadJson, MAX_RESULT);
+            writeStr(d, r.error == null ? "" : r.error, 512);
+        }
+        byte[] bytes = out.toByteArray();
+        if (bytes.length > MAX_RESULT + 1024) throw new IOException("Result frame too large");
+        return bytes;
+    }
+
+    public static Result decodeResult(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length > MAX_RESULT + 1024) throw new IOException("Invalid result frame");
+        try (DataInputStream d = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (d.readInt() != MAGIC || d.readByte() != 4) throw new IOException("Bad result header");
+            UUID id = new UUID(d.readLong(), d.readLong());
+            boolean ok = d.readBoolean();
+            String payload = readStr(d, MAX_RESULT), err = readStr(d, 512);
+            if (d.read() != -1) throw new IOException("Trailing result bytes");
+            return new Result(id, ok, payload, err);
+        }
+    }
+
+    private static void writeStr(DataOutputStream d, String s, int max) throws IOException {
+        byte[] b = (s == null ? "" : s).getBytes(StandardCharsets.UTF_8);
+        if (b.length > max) throw new IOException("String exceeds limit");
+        d.writeInt(b.length); d.write(b);
+    }
+
+    private static String readStr(DataInputStream d, int max) throws IOException {
+        int n = d.readInt();
+        if (n < 0 || n > max || n > d.available()) throw new IOException("Invalid string length");
+        byte[] b = new byte[n]; d.readFully(b);
+        return new String(b, StandardCharsets.UTF_8);
+    }
+}
+''',encoding='utf-8')
+
+    # 4. CloudStream & Flixclusive SDK compatibility shims (loaded inside the isolated worker process)
+    cs_dir=compat/'com/lagradost/cloudstream3'
+    (cs_dir/'plugins').mkdir(parents=True,exist_ok=True)
+    (cs_dir/'BranchCloudStreamCompat.kt').write_text('''package com.lagradost.cloudstream3
+
+import android.util.Base64
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import com.nuvio.tv.core.universal.BranchNativeSdkHttpBridge
+import java.net.URI
+import java.net.URLEncoder
+import java.util.EnumSet
+
+enum class TvType { Movie, TvSeries, Anime, AnimeMovie, OVA, Cartoon, AsianDrama, Documentary, Live, Others }
+enum class DubStatus { None, Subbed, Dubbed }
+enum class ShowStatus { Completed, Ongoing }
+enum class ExtractorLinkType { VIDEO, M3U8, DASH, TORRENT }
+enum class Qualities(val value: Int) {
+    Unknown(0), P144(144), P240(240), P360(360), P480(480), P720(720), P1080(1080), P1440(1440), P2160(2160)
+}
+
+data class NiceResponse(
+    val code: Int,
+    val url: String,
+    val text: String,
+    val headers: Map<String, String> = emptyMap()
+) {
+    val isSuccessful: Boolean get() = code in 200..299
+    val body: String get() = text
+    inline fun <reified T> parsed(): T = AppUtils.parseJson(text)
+    inline fun <reified T> parsedSafe(): T? = AppUtils.tryParseJson(text)
+}
+
+object AppUtils {
+    val gson = Gson()
+    inline fun <reified T> parseJson(text: String): T =
+        gson.fromJson(text, object : TypeToken<T>() {}.type)
+    inline fun <reified T> tryParseJson(text: String): T? =
+        runCatching { parseJson<T>(text) }.getOrNull()
+}
+
+fun base64Decode(str: String): String =
+    String(Base64.decode(str, Base64.DEFAULT), Charsets.UTF_8)
+
+fun base64Encode(bytes: ByteArray): String =
+    Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+object app {
+    private fun appendParams(url: String, params: Map<String, String>): String {
+        if (params.isEmpty()) return url
+        val q = params.entries.joinToString("&") { (k, v) ->
+            URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
+        }
+        return if ('?' in url) "$url&$q" else "$url?$q"
+    }
+
+    private fun mergeHeaders(headers: Map<String, String>, referer: String?, cookies: Map<String, String>): Map<String, String> {
+        if (referer.isNullOrBlank() && cookies.isEmpty()) return headers
+        return buildMap {
+            putAll(headers)
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (cookies.isNotEmpty()) put("Cookie", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        }
+    }
+
+    fun get(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        referer: String? = null,
+        params: Map<String, String> = emptyMap(),
+        cookies: Map<String, String> = emptyMap(),
+        allowRedirects: Boolean = true,
+        timeout: Long = 15L
+    ): NiceResponse = BranchNativeSdkHttpBridge.request("GET", appendParams(url, params), mergeHeaders(headers, referer, cookies), null)
+
+    fun post(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        referer: String? = null,
+        params: Map<String, String> = emptyMap(),
+        cookies: Map<String, String> = emptyMap(),
+        data: Map<String, String> = emptyMap(),
+        json: Any? = null,
+        timeout: Long = 15L
+    ): NiceResponse {
+        val hdrs = mergeHeaders(headers, referer, cookies).toMutableMap()
+        val body = when {
+            json != null -> {
+                hdrs.putIfAbsent("Content-Type", "application/json")
+                if (json is String) json else AppUtils.gson.toJson(json)
+            }
+            data.isNotEmpty() -> {
+                hdrs.putIfAbsent("Content-Type", "application/x-www-form-urlencoded")
+                data.entries.joinToString("&") { (k, v) ->
+                    URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
+                }
+            }
+            else -> null
+        }
+        return BranchNativeSdkHttpBridge.request("POST", appendParams(url, params), hdrs, body)
+    }
+}
+
+data class MainPageData(val name: String, val data: String, val isHorizontalImages: Boolean = false)
+data class MainPageRequest(val name: String, val data: String, val isHorizontalImages: Boolean = false)
+fun mainPageOf(vararg pairs: Pair<String, String>): List<MainPageData> =
+    pairs.map { MainPageData(it.first, it.second) }
+
+interface SearchResponse { val name: String; val url: String; val posterUrl: String?; val type: TvType? }
+data class MovieSearchResponse(
+    override val name: String, override val url: String, val apiName: String = "",
+    override val type: TvType? = TvType.Movie, override var posterUrl: String? = null, var year: Int? = null
+) : SearchResponse
+data class TvSeriesSearchResponse(
+    override val name: String, override val url: String, val apiName: String = "",
+    override val type: TvType? = TvType.TvSeries, override var posterUrl: String? = null, var year: Int? = null
+) : SearchResponse
+data class AnimeSearchResponse(
+    override val name: String, override val url: String, val apiName: String = "",
+    override val type: TvType? = TvType.Anime, override var posterUrl: String? = null,
+    var year: Int? = null, var dubStatus: EnumSet<DubStatus>? = null
+) : SearchResponse
+data class HomePageList(val name: String, val list: List<SearchResponse>, val isHorizontalImages: Boolean = false)
+data class HomePageResponse(val items: List<HomePageList>, val hasNext: Boolean = false)
+fun newHomePageResponse(list: HomePageList, hasNext: Boolean = false) = HomePageResponse(listOf(list), hasNext)
+fun newHomePageResponse(items: List<HomePageList>, hasNext: Boolean = false) = HomePageResponse(items, hasNext)
+
+interface LoadResponse {
+    val name: String; val url: String; val posterUrl: String?; val plot: String?; val type: TvType
+    companion object {
+        fun LoadResponse.addTrailer(url: String?) {}
+        fun LoadResponse.addActors(actors: List<String>?) {}
+        fun LoadResponse.addDuration(duration: String?) {}
+    }
+}
+data class Episode(
+    var data: String, var name: String? = null, var season: Int? = null, var episode: Int? = null,
+    var posterUrl: String? = null, var description: String? = null
+)
+data class MovieLoadResponse(
+    override val name: String, override val url: String, val apiName: String = "",
+    override val type: TvType = TvType.Movie, var dataUrl: String = url,
+    override var posterUrl: String? = null, override var plot: String? = null,
+    var year: Int? = null, var tags: List<String>? = null, var duration: Int? = null
+) : LoadResponse
+data class TvSeriesLoadResponse(
+    override val name: String, override val url: String, val apiName: String = "",
+    override val type: TvType = TvType.TvSeries, var episodes: List<Episode> = emptyList(),
+    override var posterUrl: String? = null, override var plot: String? = null,
+    var year: Int? = null, var tags: List<String>? = null, var showStatus: ShowStatus? = null
+) : LoadResponse
+data class AnimeLoadResponse(
+    val engName: String? = null, val japName: String? = null,
+    override val url: String, val apiName: String = "",
+    override val type: TvType = TvType.Anime,
+    val episodes: MutableMap<DubStatus, List<Episode>> = mutableMapOf(),
+    override var posterUrl: String? = null, override var plot: String? = null,
+    var year: Int? = null, var tags: List<String>? = null, var showStatus: ShowStatus? = null
+) : LoadResponse {
+    override val name: String get() = engName ?: japName ?: ""
+    fun addEpisodes(status: DubStatus, list: List<Episode>) { episodes[status] = list }
+}
+
+data class ExtractorLink(
+    val source: String, val name: String, val url: String,
+    var referer: String = "", var quality: Int = Qualities.Unknown.value,
+    var isM3u8: Boolean = false, var type: ExtractorLinkType = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+    var headers: Map<String, String> = emptyMap()
+)
+data class SubtitleFile(val lang: String, val url: String)
+
+abstract class ExtractorApi {
+    open val name: String = "Extractor"
+    open val mainUrl: String = ""
+    open val requiresReferer: Boolean = false
+    open suspend fun getUrl(url: String, referer: String? = null): List<ExtractorLink>? = null
+    open suspend fun getUrl(url: String, referer: String? = null, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+        getUrl(url, referer)?.forEach(callback)
+    }
+}
+
+suspend fun loadExtractor(
+    url: String,
+    referer: String? = null,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+): Boolean {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+    val match = BranchNativeSdkHttpBridge.registeredCloudStreamExtractors().firstOrNull { ext ->
+        val extHost = runCatching { URI(ext.mainUrl).host?.lowercase() }.getOrNull()
+        extHost != null && (host == extHost || host.endsWith(".$extHost"))
+    } ?: return false
+    match.getUrl(url, referer, subtitleCallback, callback)
+    return true
+}
+
+open class MainAPI {
+    open var mainUrl: String = ""
+    open var name: String = "CloudStream"
+    open var lang: String = "en"
+    open var hasMainPage: Boolean = false
+    open val supportedTypes: Set<TvType> = setOf(TvType.Movie, TvType.TvSeries)
+    open val mainPage: List<MainPageData> = emptyList()
+
+    open suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? = null
+    open suspend fun search(query: String): List<SearchResponse>? = emptyList()
+    open suspend fun load(url: String): LoadResponse? = null
+    open suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean = false
+
+    fun fixUrl(url: String): String = fixUrlNull(url) ?: ""
+    fun fixUrlNull(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (url.startsWith("http://") || url.startsWith("https://")) return url
+        if (url.startsWith("//")) return "https:$url"
+        val base = mainUrl.trimEnd('/')
+        if (base.isBlank()) return url
+        return if (url.startsWith("/")) "$base$url" else "$base/$url"
+    }
+
+    fun newMovieSearchResponse(name: String, url: String, type: TvType = TvType.Movie, fix: MovieSearchResponse.() -> Unit = {}) =
+        MovieSearchResponse(name, url, this.name, type).apply(fix)
+    fun newTvSeriesSearchResponse(name: String, url: String, type: TvType = TvType.TvSeries, fix: TvSeriesSearchResponse.() -> Unit = {}) =
+        TvSeriesSearchResponse(name, url, this.name, type).apply(fix)
+    fun newAnimeSearchResponse(name: String, url: String, type: TvType = TvType.Anime, fix: AnimeSearchResponse.() -> Unit = {}) =
+        AnimeSearchResponse(name, url, this.name, type).apply(fix)
+    fun newMovieLoadResponse(name: String, url: String, type: TvType = TvType.Movie, dataUrl: String = url, fix: MovieLoadResponse.() -> Unit = {}) =
+        MovieLoadResponse(name, url, this.name, type, dataUrl).apply(fix)
+    fun newTvSeriesLoadResponse(name: String, url: String, type: TvType = TvType.TvSeries, episodes: List<Episode> = emptyList(), fix: TvSeriesLoadResponse.() -> Unit = {}) =
+        TvSeriesLoadResponse(name, url, this.name, type, episodes).apply(fix)
+    fun newAnimeLoadResponse(name: String, url: String, type: TvType = TvType.Anime, fix: AnimeLoadResponse.() -> Unit = {}) =
+        AnimeLoadResponse(engName = name, url = url, apiName = this.name, type = type).apply(fix)
+    fun newEpisode(data: String, fix: Episode.() -> Unit = {}) = Episode(data).apply(fix)
+    fun newExtractorLink(
+        source: String, name: String, url: String,
+        type: ExtractorLinkType = ExtractorLinkType.VIDEO,
+        fix: ExtractorLink.() -> Unit = {}
+    ) = ExtractorLink(source, name, url, isM3u8 = type == ExtractorLinkType.M3U8, type = type).apply(fix)
+    fun newExtractorLink(source: String, name: String, url: String, fix: ExtractorLink.() -> Unit = {}) =
+        ExtractorLink(source, name, url).apply(fix)
+}
+''',encoding='utf-8')
+    (cs_dir/'plugins/Plugin.kt').write_text('''package com.lagradost.cloudstream3.plugins
+
+import android.content.Context
+import com.lagradost.cloudstream3.ExtractorApi
+import com.lagradost.cloudstream3.MainAPI
+import com.nuvio.tv.core.universal.BranchNativeSdkHttpBridge
+
+open class Plugin {
+    open fun load(context: Context?) {}
+    open fun beforeUnload() {}
+    fun registerMainAPI(api: MainAPI) { BranchNativeSdkHttpBridge.registerCloudStreamApi(api) }
+    fun registerExtractorAPI(extractor: ExtractorApi) { BranchNativeSdkHttpBridge.registerCloudStreamExtractor(extractor) }
+}
+''',encoding='utf-8')
+
+    flx_dir=compat/'com/flixclusive'
+    for sub in ('provider','provider/filter','model/film','model/provider'): (flx_dir/sub).mkdir(parents=True,exist_ok=True)
+    (flx_dir/'model/film/BranchFlixclusiveFilmCompat.kt').write_text('''package com.flixclusive.model.film
+
+enum class FilmType {
+    MOVIE, TV_SHOW;
+    companion object {
+        fun fromString(value: String?): FilmType =
+            if (value.equals("tv", true) || value.equals("series", true) || value.equals("tv_show", true)) TV_SHOW else MOVIE
+    }
+}
+
+interface Film {
+    val identifier: String
+    val title: String
+    val posterImage: String?
+    val filmType: FilmType
+    val homePage: String? get() = null
+    val imdbId: String? get() = null
+    val tmdbId: Int? get() = null
+    val year: Int? get() = null
+    val providerId: String get() = ""
+}
+data class FilmSearchItem(
+    override val identifier: String,
+    override val title: String,
+    override val posterImage: String? = null,
+    override val filmType: FilmType = FilmType.MOVIE,
+    override val homePage: String? = null,
+    override val imdbId: String? = null,
+    override val tmdbId: Int? = null,
+    override val year: Int? = null,
+    override val providerId: String = ""
+) : Film
+data class Season(val number: Int, val name: String = "Season $number", val episodes: List<Episode> = emptyList())
+data class Episode(
+    val number: Int,
+    val season: Int = 1,
+    val title: String = "Episode $number",
+    val id: String = "$season:$number",
+    val image: String? = null,
+    val overview: String? = null
+)
+data class FilmDetails(
+    override val identifier: String,
+    override val title: String,
+    override val posterImage: String? = null,
+    val overview: String? = null,
+    override val filmType: FilmType = FilmType.MOVIE,
+    val backdropImage: String? = null,
+    val genres: List<String> = emptyList(),
+    val rating: Double? = null,
+    val seasons: List<Season> = emptyList(),
+    val episodes: List<Episode> = emptyList(),
+    val recommendations: List<FilmSearchItem> = emptyList(),
+    override val homePage: String? = null,
+    override val imdbId: String? = null,
+    override val tmdbId: Int? = null,
+    override val year: Int? = null,
+    override val providerId: String = ""
+) : Film
+data class SearchResponseData<T>(val page: Int = 1, val results: List<T> = emptyList(), val hasNextPage: Boolean = false)
+''',encoding='utf-8')
+    (flx_dir/'model/provider/BranchFlixclusiveProviderModelCompat.kt').write_text('''package com.flixclusive.model.provider
+
+enum class SubtitleSource { ONLINE, LOCAL, EMBEDDED }
+enum class Flag { Trusted, RequiresProxy }
+
+sealed interface MediaLink { val name: String; val url: String }
+data class Stream(
+    override val name: String,
+    override val url: String,
+    val description: String? = null,
+    val customHeaders: Map<String, String> = emptyMap(),
+    val flags: Set<Flag> = emptySet()
+) : MediaLink
+data class Subtitle(
+    override val url: String,
+    val language: String,
+    val type: SubtitleSource = SubtitleSource.ONLINE
+) : MediaLink {
+    override val name: String get() = language
+}
+data class ProviderCatalog(
+    val name: String,
+    val url: String,
+    val canPaginate: Boolean = true,
+    val image: String? = null
+)
+''',encoding='utf-8')
+    (flx_dir/'provider/filter/BranchFlixclusiveFilterCompat.kt').write_text('''package com.flixclusive.provider.filter
+
+open class Filter<T>(val name: String, var state: T)
+class FilterList(val list: List<Filter<*>> = emptyList()) : List<Filter<*>> by list
+''',encoding='utf-8')
+    (flx_dir/'provider/BranchFlixclusiveProviderCompat.kt').write_text('''package com.flixclusive.provider
+
+import android.content.Context
+import com.flixclusive.model.film.Episode
+import com.flixclusive.model.film.Film
+import com.flixclusive.model.film.FilmDetails
+import com.flixclusive.model.film.FilmSearchItem
+import com.flixclusive.model.film.SearchResponseData
+import com.flixclusive.model.provider.MediaLink
+import com.flixclusive.model.provider.ProviderCatalog
+import com.flixclusive.provider.filter.FilterList
+import okhttp3.OkHttpClient
+
+abstract class ProviderApi(val client: OkHttpClient) {
+    open val baseUrl: String = ""
+    open val name: String = "Flixclusive"
+    open val catalogs: List<ProviderCatalog> = emptyList()
+    open val filters: FilterList = FilterList()
+    open suspend fun getCatalogItems(catalog: ProviderCatalog, page: Int = 1): SearchResponseData<FilmSearchItem> =
+        SearchResponseData(page, emptyList(), false)
+    open suspend fun search(title: String, page: Int = 1): SearchResponseData<FilmSearchItem> =
+        SearchResponseData(page, emptyList(), false)
+    open suspend fun search(
+        title: String, page: Int = 1, id: String? = null, imdbId: String? = null,
+        tmdbId: Int? = null, filters: FilterList = this.filters
+    ): SearchResponseData<FilmSearchItem> = search(title, page)
+    open suspend fun getFilmDetails(film: Film): FilmDetails? = null
+    open suspend fun getLinks(watchId: String, film: FilmDetails, onLinkFound: (MediaLink) -> Unit) {}
+    open suspend fun getLinks(watchId: String, film: FilmDetails, episode: Episode? = null, onLinkFound: (MediaLink) -> Unit) =
+        getLinks(watchId, film, onLinkFound)
+}
+
+abstract class Provider {
+    open fun getApi(context: Context?, client: OkHttpClient): ProviderApi? = null
+}
+''',encoding='utf-8')
+
+    # 5. Provider adapters & package store
+    (core/'BranchNativeSdkAdapters.kt').write_text('''package com.nuvio.tv.core.universal
+
+import android.content.Context
+import com.flixclusive.model.film.FilmSearchItem
+import com.flixclusive.model.film.FilmType
+import com.flixclusive.model.provider.MediaLink
+import com.flixclusive.model.provider.Stream
+import com.flixclusive.model.provider.Subtitle
+import com.flixclusive.provider.Provider
+import com.flixclusive.provider.ProviderApi
+import com.google.gson.Gson
+import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.ExtractorApi
+import com.lagradost.cloudstream3.ExtractorLink
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.NiceResponse
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.plugins.Plugin
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+
+internal object BranchNativeSdkHttpBridge {
+    interface Transport {
+        fun fetch(url: String, method: String, headers: Map<String, String>, body: String?): NiceResponse
+    }
+    private val localTransport = ThreadLocal<Transport?>()
+    private val localApis = ThreadLocal<MutableList<MainAPI>?>()
+    private val localExtractors = ThreadLocal<MutableList<ExtractorApi>?>()
+    fun <T> withBridge(transport: Transport, block: () -> T): T {
+        localTransport.set(transport)
+        localApis.set(mutableListOf())
+        localExtractors.set(mutableListOf())
+        return try { block() } finally { localTransport.remove(); localApis.remove(); localExtractors.remove() }
+    }
+    fun registerCloudStreamApi(api: MainAPI) { localApis.get()?.add(api) }
+    fun registeredCloudStreamApis(): List<MainAPI> = localApis.get()?.toList().orEmpty()
+    fun registerCloudStreamExtractor(extractor: ExtractorApi) { localExtractors.get()?.add(extractor) }
+    fun registeredCloudStreamExtractors(): List<ExtractorApi> = localExtractors.get()?.toList().orEmpty()
+    fun request(method: String, url: String, headers: Map<String, String>, body: String?): NiceResponse =
+        requireNotNull(localTransport.get()) { "Isolated HTTP bridge inactive" }.fetch(url, method, headers, body)
+    fun okHttpClient(): OkHttpClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+        val req = chain.request()
+        val hdrs = req.headers.names().associateWith { req.headers[it].orEmpty() }
+        val reqBody = req.body?.let { body ->
+            val buf = okio.Buffer()
+            body.writeTo(buf)
+            buf.readUtf8()
+        }
+        val res = request(req.method, req.url.toString(), hdrs, reqBody)
+        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(res.code).message("Branch Isolated Bridge")
+            .body(res.text.toResponseBody("application/octet-stream".toMediaType())).build()
+    }).build()
+}
+
+internal object BranchCloudStreamSdkAdapter {
+    private val gson = Gson()
+    private const val SUB_PREFIX = "branchsub:"
+    private fun encodeSubRef(index: Int, total: Int, ref: String): String =
+        if (total <= 1) ref else "$SUB_PREFIX$index:$ref"
+    private fun decodeSubRef(apis: List<MainAPI>, ref: String): Pair<MainAPI, String> {
+        if (apis.size <= 1 || !ref.startsWith(SUB_PREFIX)) return apis.first() to ref
+        val rest = ref.removePrefix(SUB_PREFIX)
+        val sep = rest.indexOf(':')
+        val idx = if (sep > 0) rest.substring(0, sep).toIntOrNull() else null
+        return if (idx != null && idx in apis.indices) apis[idx] to rest.substring(sep + 1)
+        else apis.first() to ref
+    }
+
+    suspend fun execute(classLoader: ClassLoader, start: BranchIsolatedNativeSdkWire.Start): String {
+        val cls = classLoader.loadClass(start.entrypoint)
+        val instance = cls.getDeclaredConstructor().newInstance()
+        val apis: List<MainAPI> = when (instance) {
+            is Plugin -> {
+                instance.load(null)
+                BranchNativeSdkHttpBridge.registeredCloudStreamApis().take(16).also {
+                    if (it.isEmpty()) error("CloudStream plugin registered no MainAPI")
+                }
+            }
+            is MainAPI -> listOf(instance)
+            else -> error("Unsupported CloudStream entrypoint: ${start.entrypoint}")
+        }
+        val payload: Any = when (start.operation) {
+            "CATALOG" -> {
+                val out = mutableListOf<Map<String, Any?>>()
+                val wantedMovie = start.type == "movie"
+                val matchingApis = apis.withIndex().filter { (_, api) ->
+                    if (wantedMovie) api.supportedTypes.any { it.name in setOf("Movie", "AnimeMovie", "Documentary", "Others") }
+                    else api.supportedTypes.any { it.name in setOf("TvSeries", "Anime", "OVA", "Cartoon", "AsianDrama") }
+                }.ifEmpty { apis.withIndex().toList() }
+                for ((idx, api) in matchingApis) {
+                    if (out.size >= 50) break
+                    val pageDef = api.mainPage.firstOrNull()
+                    val req = if (pageDef != null) MainPageRequest(pageDef.name, pageDef.data, pageDef.isHorizontalImages)
+                              else MainPageRequest("", "", false)
+                    val home = runCatching { api.getMainPage(start.page, req) }.getOrNull() ?: continue
+                    val items = home.items.flatMap { it.list }
+                        .filter { it.url.isNotBlank() && it.name.isNotBlank() }.distinctBy { it.url }
+                    for (it in items) {
+                        if (out.size >= 50) break
+                        val label = if (apis.size > 1) "[${api.name}] ${it.name}" else it.name
+                        out.add(mapOf("ref" to encodeSubRef(idx, apis.size, it.url), "name" to label, "poster" to api.fixUrlNull(it.posterUrl)))
+                    }
+                }
+                out
+            }
+            "SEARCH" -> {
+                val out = mutableListOf<Map<String, Any?>>()
+                val wantedMovie = start.type == "movie"
+                val matchingApis = apis.withIndex().filter { (_, api) ->
+                    if (wantedMovie) api.supportedTypes.any { it.name in setOf("Movie", "AnimeMovie", "Documentary", "Others") }
+                    else api.supportedTypes.any { it.name in setOf("TvSeries", "Anime", "OVA", "Cartoon", "AsianDrama") }
+                }.ifEmpty { apis.withIndex().toList() }
+                for ((idx, api) in matchingApis) {
+                    if (out.size >= 50) break
+                    val items = runCatching { api.search(start.query) }.getOrNull().orEmpty()
+                        .filter { it.url.isNotBlank() && it.name.isNotBlank() }.distinctBy { it.url }
+                    for (it in items) {
+                        if (out.size >= 50) break
+                        val label = if (apis.size > 1) "[${api.name}] ${it.name}" else it.name
+                        out.add(mapOf("ref" to encodeSubRef(idx, apis.size, it.url), "name" to label, "poster" to api.fixUrlNull(it.posterUrl)))
+                    }
+                }
+                out
+            }
+            "META" -> {
+                val (api, rawRef) = decodeSubRef(apis, start.ref)
+                val loaded = api.load(rawRef) ?: error("CloudStream load returned null")
+                buildMap<String, Any?> {
+                    put("ref", start.ref)
+                    put("name", loaded.name)
+                    put("poster", api.fixUrlNull(loaded.posterUrl))
+                    put("description", loaded.plot)
+                    val year = when (loaded) {
+                        is com.lagradost.cloudstream3.MovieLoadResponse -> loaded.year
+                        is TvSeriesLoadResponse -> loaded.year
+                        is AnimeLoadResponse -> loaded.year
+                        else -> null
+                    }
+                    val tags = when (loaded) {
+                        is com.lagradost.cloudstream3.MovieLoadResponse -> loaded.tags
+                        is TvSeriesLoadResponse -> loaded.tags
+                        is AnimeLoadResponse -> loaded.tags
+                        else -> null
+                    }
+                    year?.let { put("releaseInfo", it.toString()) }
+                    tags?.take(10)?.takeIf { it.isNotEmpty() }?.let { put("genres", it) }
+                }
+            }
+            "EPISODES" -> {
+                val (api, rawRef) = decodeSubRef(apis, start.ref)
+                val loaded = api.load(rawRef)
+                val rawEps = when (loaded) {
+                    is TvSeriesLoadResponse -> loaded.episodes
+                    is AnimeLoadResponse -> loaded.episodes.values.flatten()
+                    else -> emptyList()
+                }
+                val idx = apis.indexOf(api).coerceAtLeast(0)
+                rawEps.take(500).mapIndexed { i, e ->
+                    mapOf("ref" to encodeSubRef(idx, apis.size, e.data), "name" to (e.name ?: "Episode ${e.episode ?: (i + 1)}"),
+                        "season" to (e.season ?: 1), "number" to (e.episode ?: (i + 1)))
+                }
+            }
+            "STREAM" -> {
+                val rawInput = if (start.type == "series" && start.episode.isNotBlank()) start.episode else start.ref
+                val (api, data) = decodeSubRef(apis, rawInput)
+                val links = mutableListOf<ExtractorLink>()
+                val subs = mutableListOf<SubtitleFile>()
+                api.loadLinks(data, false, { subs.add(it) }, { links.add(it) })
+                val subList = subs.mapNotNull { s ->
+                    val u = api.fixUrlNull(s.url)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    mapOf("url" to u, "lang" to s.lang.ifBlank { "und" }, "label" to s.lang.ifBlank { "Subtitle" })
+                }.distinctBy { it["url"] to it["lang"] }.take(20)
+                links.mapNotNull { l ->
+                    val u = api.fixUrlNull(l.url)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val fmt = when {
+                        l.isM3u8 || l.type.name == "M3U8" || u.contains(".m3u8", true) -> "hls"
+                        l.type.name == "DASH" || u.contains(".mpd", true) -> "dash"
+                        else -> "video"
+                    }
+                    buildMap<String, Any> {
+                        put("name", l.name.ifBlank { api.name })
+                        put("title", l.source.ifBlank { api.name })
+                        put("url", u)
+                        put("format", fmt)
+                        if (api.lang.isNotBlank()) put("audio", api.lang)
+                        val info = listOfNotNull(
+                            l.quality.takeIf { it > 0 }?.let { "${it}p" },
+                            fmt.uppercase().takeIf { it != "VIDEO" },
+                            api.lang.takeIf { it.isNotBlank() }?.uppercase()
+                        ).joinToString(" · ")
+                        if (info.isNotBlank()) put("description", info)
+                        if (subList.isNotEmpty()) put("subtitles", subList)
+                    }
+                }.distinctBy { it["url"] }.take(20)
+            }
+            else -> error("Unsupported operation: ${start.operation}")
+        }
+        return gson.toJson(payload)
+    }
+}
+
+internal object BranchFlixclusiveSdkAdapter {
+    private val gson = Gson()
+    suspend fun execute(classLoader: ClassLoader, start: BranchIsolatedNativeSdkWire.Start): String {
+        val cls = classLoader.loadClass(start.entrypoint)
+        val instance = cls.getDeclaredConstructor().newInstance()
+        val client = BranchNativeSdkHttpBridge.okHttpClient()
+        val api: ProviderApi = when (instance) {
+            is Provider -> requireNotNull(instance.getApi(null, client)) { "Flixclusive Provider.getApi returned null" }
+            is ProviderApi -> instance
+            else -> error("Unsupported Flixclusive entrypoint: ${start.entrypoint}")
+        }
+        val filmType = if (start.type == "series") FilmType.TV_SHOW else FilmType.MOVIE
+        val payload: Any = when (start.operation) {
+            "CATALOG" -> {
+                val data = api.catalogs.firstOrNull()?.let { api.getCatalogItems(it, start.page) }
+                    ?: api.search("", start.page)
+                val all = data.results.filter { it.identifier.isNotBlank() && it.title.isNotBlank() }
+                val typed = all.filter { it.filmType == filmType }.ifEmpty { all }
+                typed.distinctBy { it.identifier }.take(50).map {
+                    mapOf("ref" to it.identifier, "name" to it.title, "poster" to it.posterImage)
+                }
+            }
+            "SEARCH" -> {
+                val all = api.search(start.query, start.page, null, null, null, api.filters).results
+                    .filter { it.identifier.isNotBlank() && it.title.isNotBlank() }
+                val typed = all.filter { it.filmType == filmType }.ifEmpty { all }
+                typed.distinctBy { it.identifier }.take(50).map {
+                    mapOf("ref" to it.identifier, "name" to it.title, "poster" to it.posterImage)
+                }
+            }
+            "META" -> {
+                val stub = FilmSearchItem(start.ref, start.ref, null, filmType)
+                val details = api.getFilmDetails(stub) ?: error("Flixclusive getFilmDetails returned null")
+                buildMap<String, Any?> {
+                    put("ref", details.identifier)
+                    put("name", details.title)
+                    put("poster", details.posterImage)
+                    put("description", details.overview)
+                    details.backdropImage?.let { put("background", it) }
+                    details.year?.let { put("releaseInfo", it.toString()) }
+                    details.genres.take(10).takeIf { it.isNotEmpty() }?.let { put("genres", it) }
+                }
+            }
+            "EPISODES" -> {
+                val stub = FilmSearchItem(start.ref, start.ref, null, filmType)
+                val details = api.getFilmDetails(stub) ?: error("Flixclusive getFilmDetails returned null")
+                val eps = if (details.episodes.isNotEmpty()) details.episodes else details.seasons.flatMap { it.episodes }
+                eps.take(500).map {
+                    mapOf("ref" to it.id, "name" to it.title, "season" to it.season, "number" to it.number)
+                }
+            }
+            "STREAM" -> {
+                val stub = FilmSearchItem(start.ref, start.ref, null, filmType)
+                val details = api.getFilmDetails(stub)
+                    ?: com.flixclusive.model.film.FilmDetails(start.ref, start.ref, null, null, filmType)
+                val watchId = if (start.type == "series" && start.episode.isNotBlank()) start.episode else start.ref
+                val matchedEp = if (start.type == "series") {
+                    (details.episodes + details.seasons.flatMap { it.episodes }).firstOrNull { it.id == watchId }
+                } else null
+                val links = mutableListOf<MediaLink>()
+                api.getLinks(watchId, details, matchedEp) { links.add(it) }
+                val subList = links.filterIsInstance<Subtitle>()
+                    .filter { it.url.startsWith("https://", true) }
+                    .distinctBy { it.url to it.language }
+                    .take(20).map {
+                        mapOf("url" to it.url, "lang" to it.language.ifBlank { "und" }, "label" to it.language.ifBlank { "Subtitle" })
+                    }
+                links.filterIsInstance<Stream>().filter { it.url.isNotBlank() }.distinctBy { it.url }.take(20).map { s ->
+                    val fmt = when {
+                        s.url.contains(".m3u8", true) -> "hls"
+                        s.url.contains(".mpd", true) -> "dash"
+                        else -> "video"
+                    }
+                    buildMap<String, Any> {
+                        put("name", s.name.ifBlank { api.name })
+                        put("title", s.description ?: api.name)
+                        put("url", s.url)
+                        put("format", fmt)
+                        s.description?.takeIf { it.isNotBlank() }?.let { put("description", it) }
+                        if (subList.isNotEmpty()) put("subtitles", subList)
+                    }
+                }
+            }
+            else -> error("Unsupported operation: ${start.operation}")
+        }
+        return gson.toJson(payload)
+    }
+}
+
+/** Profile-scoped encrypted-at-rest-free local storage for verified .cs3/.flx archives. */
+internal class BranchNativeSdkPackageStore(context: Context) {
+    private val root = File(context.applicationContext.filesDir, "branch_native_sdk_packages").apply { mkdirs() }
+    private fun profileDir(profile: Int) = File(root, profile.toString())
+    private fun packageFile(profile: Int, sha256: String): File {
+        require(profile > 0 && sha256.matches(Regex("[0-9a-f]{64}")))
+        return File(profileDir(profile), "$sha256.pkg")
+    }
+    fun save(profile: Int, sha256: String, bytes: ByteArray) {
+        require(bytes.size in 1..BranchNativePackageInventory.MAX_PACKAGE)
+        val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
+        require(actual == sha256)
+        profileDir(profile).mkdirs()
+        packageFile(profile, sha256).writeBytes(bytes)
+    }
+    fun load(profile: Int, sha256: String): ByteArray? {
+        val f = packageFile(profile, sha256)
+        if (!f.isFile || f.length() > BranchNativePackageInventory.MAX_PACKAGE) return null
+        val bytes = f.readBytes()
+        val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
+        return bytes.takeIf { actual == sha256 }
+    }
+    fun remove(profile: Int, sha256: String) { runCatching { packageFile(profile, sha256).delete() } }
+    fun removeProfile(profile: Int) { runCatching { profileDir(profile).deleteRecursively() } }
+}
+''',encoding='utf-8')
+
+    # 6. Isolated Android Service (:branch_native_sdk_worker)
+    (core/'BranchIsolatedNativeSdkService.kt').write_text('''package com.nuvio.tv.core.universal
+
+import android.app.Service
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Parcel
+import com.lagradost.cloudstream3.NiceResponse
+import dalvik.system.InMemoryDexClassLoader
+import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.zip.ZipInputStream
+
+/** Unexported isolated UID worker for CloudStream (.cs3) and Flixclusive (.flx) DEX execution.
+ * Never executes inside the main application process and never accesses network or app storage directly. */
+class BranchIsolatedNativeSdkService : Service() {
+    companion object {
+        internal const val START = 1
+        internal const val RESULT = 2
+        internal const val CANCEL = 3
+        internal const val FETCH = IBinder.FIRST_CALL_TRANSACTION
+        internal const val FRAME = "branch.nativesdk.frame"
+        internal const val HOST = "branch.nativesdk.host"
+        internal const val TOKEN = "branch.nativesdk.token"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor()
+    private val dexCacheLock = Any()
+    private val dexCache = object : LinkedHashMap<String, ClassLoader>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ClassLoader>?): Boolean = size > 2
+    }
+    private var running: String? = null
+    private var ownerUid = -1
+    private val messenger = Messenger(Handler(Looper.getMainLooper()) { message -> handle(message) })
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    private fun killWorker() {
+        if (android.os.Process.myUid() % 100000 in 90000..99999) {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    private fun send(to: Messenger, frame: ByteArray) {
+        runCatching { to.send(Message.obtain(null, RESULT).apply { data = Bundle().apply { putByteArray(FRAME, frame) } }) }
+    }
+
+    private fun handle(message: Message): Boolean {
+        if (android.os.Process.myUid() % 100000 !in 90000..99999) return true
+        if (message.what == CANCEL) {
+            if (message.sendingUid == ownerUid && message.data.getString(TOKEN) == running) killWorker()
+            return true
+        }
+        if (message.what != START || message.replyTo == null || message.sendingUid < 0 ||
+            message.sendingUid == android.os.Process.myUid()) return true
+        val target = message.replyTo
+        val packet = runCatching { message.data.getByteArray(FRAME) }.getOrNull() ?: return true
+        val start = runCatching { BranchIsolatedNativeSdkWire.decodeStart(packet) }.getOrNull() ?: return true
+        val host = message.data.getBinder(HOST) ?: return true
+        if (running != null) {
+            send(target, BranchIsolatedNativeSdkWire.encodeResult(
+                BranchIsolatedNativeSdkWire.Result(start.id, false, "", "Worker busy")))
+            return true
+        }
+        val token = start.id.toString(); running = token; ownerUid = message.sendingUid
+        val watchdog = Runnable { if (running == token) killWorker() }
+        main.postDelayed(watchdog, 18500)
+        executor.execute {
+            val frame = try {
+                val json = runBlocking { evaluate(start, host) }
+                BranchIsolatedNativeSdkWire.encodeResult(
+                    BranchIsolatedNativeSdkWire.Result(start.id, true, json, ""))
+            } catch (e: Exception) {
+                BranchIsolatedNativeSdkWire.encodeResult(
+                    BranchIsolatedNativeSdkWire.Result(start.id, false, "", (e.message ?: "Execution failed").take(200)))
+            }
+            main.post {
+                if (running == token) {
+                    main.removeCallbacks(watchdog); running = null; ownerUid = -1
+                    send(target, frame)
+                }
+            }
+        }
+        return true
+    }
+
+    private suspend fun evaluate(start: BranchIsolatedNativeSdkWire.Start, host: IBinder): String {
+        if (Build.VERSION.SDK_INT < 27) error("In-memory isolated DEX requires Android 8.1+")
+        val inventory = BranchNativePackageInventory.inspect(start.packageBytes)
+        require(!inventory.nativeLibraries) { "Packages with native .so libraries are blocked in isolated runtime" }
+        require(inventory.definesEntrypoint(start.entrypoint)) { "Entrypoint missing from package DEX" }
+        val dexLoader = synchronized(dexCacheLock) { dexCache[inventory.sha256] } ?: run {
+            val dexBuffers = extractDex(start.packageBytes)
+            val filteredParent = ShimOnlyClassLoader(javaClass.classLoader!!)
+            InMemoryDexClassLoader(dexBuffers, filteredParent).also { loader ->
+                synchronized(dexCacheLock) { dexCache[inventory.sha256] = loader }
+            }
+        }
+        var seq = 0
+        val transport = object : BranchNativeSdkHttpBridge.Transport {
+            override fun fetch(url: String, method: String, headers: Map<String, String>, body: String?): NiceResponse {
+                val req = BranchIsolatedNativeSdkWire.encodeFetch(
+                    BranchIsolatedNativeSdkWire.Fetch(start.id, ++seq, url, method, headers, body))
+                val data = Parcel.obtain(); val reply = Parcel.obtain()
+                try {
+                    data.writeByteArray(req)
+                    check(host.transact(FETCH, data, reply, 0)); reply.readException()
+                    require(reply.dataAvail() <= BranchIsolatedNativeSdkWire.MAX_REPLY + 65536)
+                    val received = BranchIsolatedNativeSdkWire.decodeReply(requireNotNull(reply.createByteArray()))
+                    require(received.id == start.id && received.seq == seq)
+                    return NiceResponse(received.status, received.url, received.body.toString(Charsets.UTF_8), received.headers)
+                } finally { data.recycle(); reply.recycle() }
+            }
+        }
+        return BranchNativeSdkHttpBridge.withBridge(transport) {
+            runBlocking {
+                when (start.ecosystem) {
+                    "cloudstream" -> BranchCloudStreamSdkAdapter.execute(dexLoader, start)
+                    "flixclusive" -> BranchFlixclusiveSdkAdapter.execute(dexLoader, start)
+                    else -> error("Unsupported native SDK ecosystem")
+                }
+            }
+        }
+    }
+
+    private fun extractDex(archive: ByteArray): Array<ByteBuffer> {
+        val list = mutableListOf<ByteBuffer>()
+        ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
+            var entry = zip.nextEntry
+            val buf = ByteArray(8192)
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name.matches(Regex("classes([2-9]|[1-9][0-9]+)?[.]dex"))) {
+                    val out = ByteArrayOutputStream()
+                    var n = zip.read(buf)
+                    while (n != -1) { out.write(buf, 0, n); n = zip.read(buf) }
+                    list.add(ByteBuffer.wrap(out.toByteArray()))
+                }
+                zip.closeEntry()
+                entry = zip.nextEntry
+            }
+        }
+        require(list.isNotEmpty()) { "No DEX bytecode found" }
+        return list.toTypedArray()
+    }
+
+    /** Restricts plugin class resolution to SDK shims and safe platform packages. */
+    private class ShimOnlyClassLoader(private val hostLoader: ClassLoader) : ClassLoader(getSystemClassLoader()) {
+        override fun loadClass(name: String, resolve: Boolean): Class<*> {
+            if (name.startsWith("com.lagradost.cloudstream3.") || name.startsWith("com.flixclusive.") ||
+                name.startsWith("kotlin.") || name.startsWith("kotlinx.") || name.startsWith("okhttp3.") ||
+                name.startsWith("org.json.") || name.startsWith("org.jsoup.") || name.startsWith("com.google.gson.")) {
+                return hostLoader.loadClass(name)
+            }
+            if (name.startsWith("com.nuvio.") || name.startsWith("com.branch.")) {
+                throw ClassNotFoundException("Restricted internal class: $name")
+            }
+            return super.loadClass(name, resolve)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= TRIM_MEMORY_BACKGROUND || level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_UI_HIDDEN) {
+            synchronized(dexCacheLock) { dexCache.clear() }
+        }
+        super.onTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        synchronized(dexCacheLock) { dexCache.clear() }
+        super.onLowMemory()
+    }
+
+    override fun onDestroy() {
+        synchronized(dexCacheLock) { dexCache.clear() }
+        if (running != null) killWorker()
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+}
+''',encoding='utf-8')
+
+    # 7. Host-side isolated service transport + BranchSignedNativeSdkSession
+    (core/'BranchAndroidIsolatedNativeSdk.kt').write_text('''package com.nuvio.tv.core.universal
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Binder
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Parcel
+import android.os.RemoteException
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+internal class BranchAndroidNativeSdkTransport(context: Context) {
+    private val app = context.applicationContext
+
+    fun execute(startBytes: ByteArray, onFetch: (BranchIsolatedNativeSdkWire.Fetch) -> BranchIsolatedNativeSdkWire.Reply,
+                timeoutMillis: Long, active: () -> Boolean): BranchIsolatedNativeSdkWire.Result? {
+        if (Looper.myLooper() == Looper.getMainLooper() || startBytes.size > BranchIsolatedNativeSdkWire.MAX_START) return null
+        val id = runCatching { BranchIsolatedNativeSdkWire.decodeStart(startBytes).id.toString() }.getOrNull() ?: return null
+        val result = AtomicReference<BranchIsolatedNativeSdkWire.Result?>()
+        val failed = AtomicReference(false)
+        val workerUid = AtomicInteger(-1)
+        val remote = AtomicReference<Messenger?>()
+        val signal = CountDownLatch(1)
+
+        fun acceptUid(uid: Int): Boolean {
+            if (uid < 0 || uid == android.os.Process.myUid()) return false
+            return workerUid.compareAndSet(-1, uid) || workerUid.get() == uid
+        }
+
+        val callback = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code != BranchIsolatedNativeSdkService.FETCH || reply == null) return super.onTransact(code, data, reply, flags)
+                if (!acceptUid(Binder.getCallingUid()) || result.get() != null || !active() ||
+                    data.dataAvail() > BranchIsolatedNativeSdkWire.MAX_FETCH + 16) {
+                    reply.writeNoException(); reply.writeByteArray(null); return true
+                }
+                val respBytes = runCatching {
+                    val fetch = BranchIsolatedNativeSdkWire.decodeFetch(requireNotNull(data.createByteArray()))
+                    BranchIsolatedNativeSdkWire.encodeReply(onFetch(fetch))
+                }.getOrNull()
+                reply.writeNoException(); reply.writeByteArray(respBytes)
+                return true
+            }
+        }
+
+        val recipient = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (msg.what == BranchIsolatedNativeSdkService.RESULT) {
+                val frame = runCatching { msg.data.getByteArray(BranchIsolatedNativeSdkService.FRAME) }.getOrNull()
+                if (acceptUid(msg.sendingUid) && frame != null && frame.size <= BranchIsolatedNativeSdkWire.MAX_RESULT + 1024) {
+                    runCatching { BranchIsolatedNativeSdkWire.decodeResult(frame) }.onSuccess {
+                        result.compareAndSet(null, it); signal.countDown()
+                    }.onFailure { failed.set(true); signal.countDown() }
+                } else {
+                    failed.set(true); signal.countDown()
+                }
+            }
+            true
+        })
+
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                if (result.get() != null || !active()) return
+                try {
+                    val m = Messenger(binder); remote.set(m)
+                    m.send(Message.obtain(null, BranchIsolatedNativeSdkService.START).apply {
+                        replyTo = recipient
+                        data = Bundle().apply {
+                            putByteArray(BranchIsolatedNativeSdkService.FRAME, startBytes)
+                            putBinder(BranchIsolatedNativeSdkService.HOST, callback)
+                        }
+                    })
+                } catch (_: RemoteException) { failed.set(true); signal.countDown() }
+                catch (_: Exception) { failed.set(true); signal.countDown() }
+            }
+            override fun onServiceDisconnected(name: ComponentName) { failed.set(true); signal.countDown() }
+            override fun onBindingDied(name: ComponentName) { failed.set(true); signal.countDown() }
+            override fun onNullBinding(name: ComponentName) { failed.set(true); signal.countDown() }
+        }
+
+        val began = System.nanoTime(); var bound = false
+        return try {
+            if (!active()) return null
+            bound = app.bindService(Intent(app, BranchIsolatedNativeSdkService::class.java), connection, Context.BIND_AUTO_CREATE)
+            if (!bound) return null
+            while (true) {
+                val left = timeoutMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began)
+                if (left <= 0 || !active() || failed.get()) return null
+                if (signal.await(minOf(left, 25), TimeUnit.MILLISECONDS)) return result.get()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); null
+        } finally {
+            if (result.get() == null) runCatching {
+                remote.get()?.send(Message.obtain(null, BranchIsolatedNativeSdkService.CANCEL).apply {
+                    data = Bundle().apply { putString(BranchIsolatedNativeSdkService.TOKEN, id) }
+                })
+            }
+            if (bound) runCatching { app.unbindService(connection) }
+        }
+    }
+}
+
+internal class BranchSignedNativeSdkSession(
+    private val parent: BranchParentEngine,
+    private val http: BranchHttpRuntime,
+    private val packages: BranchNativeSdkPackageStore,
+    private val transport: BranchAndroidNativeSdkTransport
+) {
+    fun executeLease(lease: BranchProviderLease, request: BranchProviderRequest): BranchTaskResult<String> {
+        if (lease.format !in BranchAuthorizedNativeSdk.formats || lease.operation != request.operation) return BranchTaskResult.Unavailable
+        val module = BranchExtensionModule.parse(lease.artifact())
+        val adapter = module.adapter(request.type) as? BranchExtensionModule.Adapter.NativeSdk ?: return BranchTaskResult.Unavailable
+        val pkgBytes = packages.load(lease.profileId, adapter.sha256) ?: return BranchTaskResult.Unavailable
+        return parent.execute(lease.profileId, lease.format, lease::active) {
+            val id = UUID.randomUUID()
+            val start = BranchIsolatedNativeSdkWire.encodeStart(
+                BranchIsolatedNativeSdkWire.Start(
+                    id, adapter.ecosystem, adapter.entrypoint, request.operation.name, request.type,
+                    request.args.query, request.args.ref, request.args.episode, request.args.page, pkgBytes
+                )
+            )
+            val res = transport.execute(start, { fetch ->
+                val broker = lease.brokerForAbsoluteUrl(BranchIsolatedNativeSdkWire.MAX_REPLY.toLong())
+                val reqBody = if (fetch.method.equals("POST", true)) fetch.body.orEmpty() else ""
+                val r = http.exchange(broker, fetch.url, fetch.method, emptyMap(), fetch.headers, reqBody)
+                BranchIsolatedNativeSdkWire.Reply(fetch.id, fetch.seq, r.status, r.url, r.headers, r.body)
+            }, 18000L, lease::active) ?: error("Isolated native SDK worker failed or timed out")
+            require(res.ok) { res.error.ifBlank { "Native SDK execution failed" } }
+            res.payloadJson
+        }
+    }
+}
+''',encoding='utf-8')
+
+    # 8. Register isolated service in branchEngine AndroidManifest.xml
+    manifest=m/'branchEngine/src/main/AndroidManifest.xml'
+    change(manifest,'</application>',
+        '<service android:name="com.nuvio.tv.core.universal.BranchIsolatedNativeSdkService" android:exported="false" android:isolatedProcess="true" android:process=":branch_native_sdk_worker" /></application>')
+
+    # 9. Wire BranchSignedNativeSdkSession into BranchSignedCatalogRouter, BranchUniversalEngine, BranchMobileHost
+    router=core/'BranchSignedCatalogRouter.kt'
+    change(router,'    private val extension:BranchSignedExtensionSession?=null',
+        '    private val extension:BranchSignedExtensionSession?=null,\n    private val nativeSdk:BranchSignedNativeSdkSession?=null')
+    change(router,'    private data class Title(val ref:String,val name:String,val poster:String?,val description:String?)',
+        '    private data class Title(val ref:String,val name:String,val poster:String?,val description:String?,val background:String?=null,val releaseInfo:String?=null,val genres:List<String> = emptyList())')
+    change(router,'private fun weight(t:Title)=256L+2L*(t.ref.length+t.name.length+(t.poster?.length?:0)+(t.description?.length?:0))',
+        'private fun weight(t:Title)=256L+2L*(t.ref.length+t.name.length+(t.poster?.length?:0)+(t.description?.length?:0)+(t.background?.length?:0)+(t.releaseInfo?.length?:0)+t.genres.sumOf{it.length})')
+    change(router,'''    private fun title(x:Any?,lease:BranchProviderLease):Title {
+        val o=row(x)
+        return Title(ref(o["ref"]),requireNotNull(safeText(o["name"],256)),
+            allowedUrl(o["poster"],lease),safeText(o["description"],4096))
+    }
+    private fun meta(key:TitleKey,t:Title)=buildMap<String,Any>{
+        put("id",id(key));put("type",key.scope.type);put("name",t.name)
+        t.poster?.let{put("poster",it)};t.description?.let{put("description",it)}
+    }''','''    private fun title(x:Any?,lease:BranchProviderLease):Title {
+        val o=row(x)
+        val genres=(o["genres"] as? List<*>)?.take(10)?.mapNotNull{safeText(it,48)}.orEmpty()
+        return Title(ref(o["ref"]),requireNotNull(safeText(o["name"],256)),
+            allowedUrl(o["poster"],lease),safeText(o["description"],4096),
+            allowedUrl(o["background"],lease),safeText(o["releaseInfo"],32),genres)
+    }
+    private fun meta(key:TitleKey,t:Title)=buildMap<String,Any>{
+        put("id",id(key));put("type",key.scope.type);put("name",t.name)
+        t.poster?.let{put("poster",it)};t.description?.let{put("description",it)}
+        t.background?.let{put("background",it)};t.releaseInfo?.let{put("releaseInfo",it)}
+        if(t.genres.isNotEmpty())put("genres",t.genres)
+    }''')
+    change(router,'''        if(selected==BranchProviderAdapter.EXTENSION){
+            val result=extension?.executeLease(lease,request)?:BranchTaskResult.Unavailable''','''        if(selected==BranchProviderAdapter.EXTENSION && lease.format in BranchAuthorizedNativeSdk.formats){
+            val result=nativeSdk?.executeLease(lease,request)?:BranchTaskResult.Unavailable
+            val text=when(result){is BranchTaskResult.Success->result.value;BranchTaskResult.Busy->throw Busy()
+                BranchTaskResult.Failed->error("Native SDK execution failed");else->throw Missing()}
+            if(!lease.active())throw Missing()
+            return BranchBoundedJson.parse(text)
+        }
+        if(selected==BranchProviderAdapter.EXTENSION){
+            val result=extension?.executeLease(lease,request)?:BranchTaskResult.Unavailable''')
+    change(router,'access.format.importFormat?.label?:BranchAuthorizedHttpBridge.label(access.format)?:when(access.format)',
+        'access.format.importFormat?.label?:BranchAuthorizedHttpBridge.label(access.format)?:BranchAuthorizedNativeSdk.label(access.format)?:when(access.format)')
+    change(router,'val provider=BranchAuthorizedHttpBridge.label(access.format)?:"Branch · ${scope.provider}"',
+        'val provider=BranchAuthorizedHttpBridge.label(access.format)?:BranchAuthorizedNativeSdk.label(access.format)?:"Branch · ${scope.provider}"')
+
+    engine=core/'BranchUniversalEngine.kt'
+    change(engine,'    private val signedCatalogDelegate=lazy { BranchSignedCatalogRouter(signedVault.store,signedHttpSession(),signedJsSession(),memory,BranchSignedWasmSession(parent,httpRuntime),BranchSignedLuaSession(parent,httpRuntime),BranchSignedPythonSession(parent,httpRuntime),BranchSignedDartSession(parent,httpRuntime),BranchSignedNativeSession(parent,httpRuntime,runtimes.nativeKernel),BranchSignedExtensionSession(parent,httpRuntime)).also{it.setMemoryPressure(parent.memoryPressure())} }',
+        '''    internal val nativeSdkPackages = BranchNativeSdkPackageStore(context)
+    private val nativeSdkTransport by lazy { BranchAndroidNativeSdkTransport(context) }
+    private val signedCatalogDelegate=lazy { BranchSignedCatalogRouter(signedVault.store,signedHttpSession(),signedJsSession(),memory,BranchSignedWasmSession(parent,httpRuntime),BranchSignedLuaSession(parent,httpRuntime),BranchSignedPythonSession(parent,httpRuntime),BranchSignedDartSession(parent,httpRuntime),BranchSignedNativeSession(parent,httpRuntime,runtimes.nativeKernel),BranchSignedExtensionSession(parent,httpRuntime),BranchSignedNativeSdkSession(parent,httpRuntime,nativeSdkPackages,nativeSdkTransport)).also{it.setMemoryPressure(parent.memoryPressure())} }''')
+    change(engine,'    internal fun prepareDirectJs(profile:Int,draft:BranchDirectJsImport.Draft,active:()->Boolean):BranchPluginReview {','''    internal fun prepareNativePackage(profile:Int,bytes:ByteArray,originOverride:String="",active:()->Boolean):BranchPluginReview {
+        require(active())
+        val inv=BranchNativePackageInventory.inspect(bytes)
+        require(!inv.nativeLibraries) { "Packages containing native .so libraries cannot be installed in the isolated runtime" }
+        val json=org.json.JSONObject(inv.manifest)
+        val cloud=json.has("pluginClassName");val flix=json.has("providerClassName")
+        require(cloud!=flix) { "Unrecognized native extension manifest" }
+        val format=if(cloud)BranchNativeFormat.CLOUDSTREAM_NATIVE else BranchNativeFormat.FLIXCLUSIVE_NATIVE
+        val eco=BranchAuthorizedNativeSdk.ecosystem(format)!!
+        val entry=json.optString(if(cloud)"pluginClassName" else "providerClassName")
+        require(inv.definesEntrypoint(entry)) { "Manifest entrypoint not found in package DEX" }
+        val origins=linkedSetOf<String>()
+        for(raw in listOf(originOverride.trim(),json.optString("repositoryUrl"),json.optString("website"),json.optString("baseUrl"),json.optString("url"))){
+            if(raw.isNotBlank()) runCatching{ BranchOriginPolicy.http(raw).also{require(it.scheme=="https")} }.getOrNull()?.let{origins.add(BranchOriginPolicy.origin(it))}
+        }
+        require(origins.isNotEmpty()) { "Provide a valid HTTPS origin (e.g. https://example.com) for this native extension" }
+        val types=listOf("movie","series")
+        val artifact=("BRANCH-NATIVE-SDK-1\\necosystem\\t$eco\\nentrypoint\\t$entry\\nsha256\\t${inv.sha256}\\n"+
+            origins.joinToString("\\n"){"origin\\t$it"}+"\\n"+types.joinToString("\\n"){"type\\t$it"}+"\\n").toByteArray(Charsets.UTF_8)
+        val hash=BranchProviderPackage.sha256(artifact)
+        val ops=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.SEARCH,BranchProviderOperation.META,BranchProviderOperation.EPISODES,BranchProviderOperation.STREAM)
+        val manifest=BranchProviderManifest(1,"${BranchDirectJsImport.ID_PREFIX}${format.key}.${inv.sha256}","1.0.0",
+            format,BranchRuntimeComponent.HTTP_JSON,1,1,BranchExtensionModule.ENTRYPOINT,origins.toList(),ops,hash,BranchDirectJsImport.KEY_ID)
+        nativeSdkPackages.save(profile,inv.sha256,bytes)
+        val draft=BranchDirectJsImport.Draft(format,origins.first(),origins.first(),"movie")
+        return try {
+            installer.prepareLocal(profile,BranchDirectJsImport.Prepared(draft,manifest,artifact),localImportKey(),active)
+        } catch (e: Exception) {
+            nativeSdkPackages.remove(profile,inv.sha256)
+            throw e
+        }
+    }
+    internal fun prepareDirectJs(profile:Int,draft:BranchDirectJsImport.Draft,active:()->Boolean):BranchPluginReview {''')
+    change(engine,'''        BranchSignedCatalogRouter.providerFromBase(base)?.let { provider->
+            signedVault.store.remove(profileId,provider)
+            signedCatalog.evict(profileId,provider)
+            return
+        }''','''        BranchSignedCatalogRouter.providerFromBase(base)?.let { provider->
+            signedVault.store.remove(profileId,provider)
+            signedCatalog.evict(profileId,provider)
+            if(provider.startsWith("${BranchDirectJsImport.ID_PREFIX}cloudstream-native.")||provider.startsWith("${BranchDirectJsImport.ID_PREFIX}flixclusive-native.")){
+                nativeSdkPackages.remove(profileId,provider.substringAfterLast('.'))
+            }
+            return
+        }''')
+
+    host=core/'BranchMobileHost.kt'
+    change(host,'    fun removeProfile(profile: Int) { m3u.removeProfile(profile); personal.removeProfile(profile); vault.removeProfile(profile) }',
+        '''    fun prepareNativePackage(profile: Int, bytes: ByteArray, originOverride: String = "", active: () -> Boolean): SignedPreview {
+        signedReview = null
+        val review = engine.prepareNativePackage(profile, bytes, originOverride, active)
+        val token = java.util.UUID.randomUUID().toString()
+        signedReview = token to review
+        val manifest = review.manifest
+        return SignedPreview(token, listOf(
+            "Provider: ${manifest.providerId}",
+            "Format: ${BranchAuthorizedNativeSdk.label(manifest.format) ?: manifest.format.key}",
+            "Allowed origins: ${manifest.origins.joinToString()}"
+        ).joinToString("\\n"))
+    }
+    fun cleanupNativePackage(profile: Int, sha256: String) { engine.nativeSdkPackages.remove(profile, sha256) }
+    fun removeProfile(profile: Int) { m3u.removeProfile(profile); personal.removeProfile(profile); vault.removeProfile(profile); engine.nativeSdkPackages.removeProfile(profile) }''')
+
+    # 10. Wire Mobile Runtime, Inspection UI & Source Filtering
+    origins=common/'features/streams/BranchGenesisSources.kt'
+    change(origins,'        "cloudstream", "cloudstream-cs3", "cloudstream-http" -> "CloudStream"','        "cloudstream", "cloudstream-cs3", "cloudstream-http", "cloudstream-native" -> "CloudStream"')
+    change(origins,'        "flixclusive", "flixclusive-http" -> "Flixclusive"','        "flixclusive", "flixclusive-http", "flixclusive-native" -> "Flixclusive"')
+
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(runtime,'    suspend fun approveSigned(token: String): AddAddonResult = signedMutex.withLock {',
+        '''    suspend fun installNativePackage(bytes: ByteArray, originOverride: String = ""): AddAddonResult = signedMutex.withLock {
+        val engine = host ?: return@withLock AddAddonResult.Error("Branch Giant Engine not ready")
+        val id = profile(true) ?: return@withLock AddAddonResult.Error("Sign in and select a profile first")
+        val sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        return try {
+            val preview = withContext(Dispatchers.IO) { engine.prepareNativePackage(id, bytes, originOverride) { profile() == id } }
+            val ok = engine.approveSigned(id, preview.token, { profile() == id }) { url ->
+                val base = url.removeSuffix("/manifest.json")
+                pending[base] = id
+                try {
+                    AddonRepository.addAddon(url) is AddAddonResult.Success
+                } finally { pending.remove(base, id) }
+            }
+            if (ok) AddAddonResult.Success else {
+                engine.cleanupNativePackage(id, sha256)
+                AddAddonResult.Error("Native package registration failed")
+            }
+        } catch (e: CancellationException) {
+            engine.cleanupNativePackage(id, sha256)
+            throw e
+        } catch (e: Exception) {
+            engine.cleanupNativePackage(id, sha256)
+            AddAddonResult.Error(e.message ?: "Native package installation failed")
+        }
+    }
+    suspend fun approveSigned(token: String): AddAddonResult = signedMutex.withLock {''')
+
+    # Update BranchNativeInspection to support optional isolated install of eligible packages
+    (common/'features/addons/BranchNativeInspection.kt').write_text('''package com.nuvio.app.features.addons
+
+import androidx.compose.runtime.Composable
+
+internal data class BranchNativeInspectionResult(
+    val report: String,
+    val installableBytes: ByteArray? = null,
+    val defaultOrigin: String = ""
+)
+
+@Composable
+internal expect fun rememberBranchNativeInspector(onResult: (BranchNativeInspectionResult) -> Unit): () -> Unit
+
+internal expect suspend fun installBranchNativePackage(bytes: ByteArray, originOverride: String = ""): AddAddonResult
+''',encoding='utf-8')
+
+    (ios/'features/addons/BranchNativeInspection.kt').write_text('''package com.nuvio.app.features.addons
+
+import androidx.compose.runtime.Composable
+
+@Composable
+internal actual fun rememberBranchNativeInspector(onResult: (BranchNativeInspectionResult) -> Unit): () -> Unit =
+    { onResult(BranchNativeInspectionResult("Native extension inspection is available only on Branch Mobile for Android.")) }
+
+internal actual suspend fun installBranchNativePackage(bytes: ByteArray, originOverride: String): AddAddonResult =
+    AddAddonResult.Error("Native extension runtime is available only on Branch Mobile for Android.")
+''',encoding='utf-8')
+
+    android_insp=android/'features/addons/BranchNativeInspection.kt'
+    change(android_insp,'internal fun describeBranchNativePackage(bytes: ByteArray): String {','internal fun describeBranchNativePackage(bytes: ByteArray): BranchNativeInspectionResult {')
+    change(android_insp,'''    return buildString {
+        appendLine("$name · $version")
+        appendLine("Format: $ecosystem")
+        appendLine("Entrypoint: $entrypoint")
+        appendLine("DEX files: ${inventory.dexCount}")
+        appendLine("SDK references: ${inventory.sdkFamilies.joinToString().ifBlank { "None identified" }}")
+        appendLine("Resources requested: ${manifest.optBoolean("requiresResources")}")
+        appendLine("Native libraries: ${inventory.nativeLibraries}")
+        appendLine("SDK namespace definitions: ${inventory.bundledSdk}")
+        appendLine("SHA-256: ${inventory.sha256}")
+        append("Inspection only. Not installed or executed. A compatible, isolated SDK runtime is still required.")
+    }''','''    val eligible = !inventory.nativeLibraries
+    val detectedOrigin = listOf(
+        manifest.optString("repositoryUrl"),
+        manifest.optString("website"),
+        manifest.optString("baseUrl"),
+        manifest.optString("url")
+    ).firstOrNull { it.startsWith("https://") }.orEmpty()
+    val report = buildString {
+        appendLine("$name · $version")
+        appendLine("Format: $ecosystem")
+        appendLine("Entrypoint: $entrypoint")
+        appendLine("DEX files: ${inventory.dexCount}")
+        appendLine("SDK references: ${inventory.sdkFamilies.joinToString().ifBlank { "None identified" }}")
+        appendLine("Resources requested: ${manifest.optBoolean("requiresResources")}")
+        appendLine("Native libraries: ${inventory.nativeLibraries}")
+        appendLine("SDK namespace definitions: ${inventory.bundledSdk}")
+        appendLine("SHA-256: ${inventory.sha256}")
+        append(if (eligible) "Eligible for Isolated Native SDK Runtime (:branch_native_sdk_worker). Real-world plugin compatibility is not yet device-verified."
+               else "Blocked: packages with native .so libraries are not permitted in the isolated runtime.")
+    }
+    return BranchNativeInspectionResult(report, if (eligible) bytes else null, detectedOrigin)''')
+    change(android_insp,'internal actual fun rememberBranchNativeInspector(onResult: (String) -> Unit): () -> Unit {','internal actual fun rememberBranchNativeInspector(onResult: (BranchNativeInspectionResult) -> Unit): () -> Unit {')
+    change(android_insp,'                    callback.value("Inspection failed. Package was not installed.\\n" + (e.message ?: "Invalid package").take(200))',
+        '                    callback.value(BranchNativeInspectionResult("Inspection failed. Package was not installed.\\n" + (e.message ?: "Invalid package").take(200)))')
+    with android_insp.open('a',encoding='utf-8') as f:
+        f.write('''
+internal actual suspend fun installBranchNativePackage(bytes: ByteArray, originOverride: String): AddAddonResult =
+    com.nuvio.app.core.network.BranchMobileRuntime.installNativePackage(bytes, originOverride)
+''')
+
+    store=common/'features/addons/BranchExtensionStore.kt'
+    change(store,'    var nativeInspection by remember { mutableStateOf<String?>(null) }',
+        '    var nativeInspection by remember { mutableStateOf<BranchNativeInspectionResult?>(null) }')
+    change(store,'''    nativeInspection?.let { report ->
+        AlertDialog(onDismissRequest = { nativeInspection = null },
+            title = { Text("Native extension compatibility") },
+            text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) { Text(report) } },
+            confirmButton = { TextButton(onClick = { nativeInspection = null }) { Text("Done") } })
+    }''','''    nativeInspection?.let { result ->
+        var originInput by remember(result) { mutableStateOf(result.defaultOrigin) }
+        AlertDialog(onDismissRequest = { nativeInspection = null },
+            title = { Text("Native extension compatibility") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    Text(result.report)
+                    if (result.installableBytes != null) {
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = originInput,
+                            onValueChange = { originInput = it },
+                            label = { Text("Allowed HTTPS origin") },
+                            placeholder = { Text("https://example.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            dismissButton = result.installableBytes?.let { pkgBytes ->
+                {
+                    TextButton(enabled = !installBusy, onClick = {
+                        val origin = originInput.trim()
+                        nativeInspection = null
+                        installBusy = true
+                        scope.launch {
+                            try {
+                                val res = installBranchNativePackage(pkgBytes, origin)
+                                message = if (res is AddAddonResult.Success) "Installed in Isolated Native SDK Runtime"
+                                          else (res as? AddAddonResult.Error)?.message ?: "Native install failed"
+                            } finally { installBusy = false }
+                        }
+                    }) { Text("Install in Isolated Runtime") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { nativeInspection = null }) { Text("Done") } })
+    }''')
+
+    # 11. Unit test for bounded IPC wire framing
+    (tests/'BranchIsolatedNativeSdkWireTest.java').write_text('''package com.nuvio.tv.core.universal;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.UUID;
+
+/** Unit checks for bounded IPC framing in BranchIsolatedNativeSdkWire. */
+public final class BranchIsolatedNativeSdkWireTest {
+    static void check(boolean v) { if (!v) throw new AssertionError(); }
+    static void reject(RunnableWithIo r) throws Exception {
+        try { r.run(); } catch (IOException e) { return; }
+        throw new AssertionError("Expected IOException");
+    }
+    interface RunnableWithIo { void run() throws IOException; }
+
+    @org.junit.Test public void wireChecks() throws Exception { main(new String[0]); }
+
+    public static void main(String[] args) throws Exception {
+        UUID id = UUID.randomUUID();
+        byte[] pkg = new byte[] { 1, 2, 3, 4 };
+        byte[] startBytes = BranchIsolatedNativeSdkWire.encodeStart(
+            new BranchIsolatedNativeSdkWire.Start(id, "cloudstream", "sample.Plugin", "SEARCH", "movie", "matrix", "", "", 1, pkg));
+        BranchIsolatedNativeSdkWire.Start s = BranchIsolatedNativeSdkWire.decodeStart(startBytes);
+        check(s.id.equals(id) && "cloudstream".equals(s.ecosystem) && "sample.Plugin".equals(s.entrypoint) && s.page == 1 && s.packageBytes.length == 4);
+
+        byte[] fetchBytes = BranchIsolatedNativeSdkWire.encodeFetch(
+            new BranchIsolatedNativeSdkWire.Fetch(id, 7, "https://example.com/api", "GET", Collections.singletonMap("Accept", "application/json"), null));
+        BranchIsolatedNativeSdkWire.Fetch f = BranchIsolatedNativeSdkWire.decodeFetch(fetchBytes);
+        check(f.id.equals(id) && f.seq == 7 && "https://example.com/api".equals(f.url) && f.body == null);
+
+        byte[] replyBytes = BranchIsolatedNativeSdkWire.encodeReply(
+            new BranchIsolatedNativeSdkWire.Reply(id, 7, 200, "https://example.com/api", Collections.emptyMap(), "{}".getBytes()));
+        BranchIsolatedNativeSdkWire.Reply r = BranchIsolatedNativeSdkWire.decodeReply(replyBytes);
+        check(r.id.equals(id) && r.seq == 7 && r.status == 200 && r.body.length == 2);
+
+        byte[] resultBytes = BranchIsolatedNativeSdkWire.encodeResult(
+            new BranchIsolatedNativeSdkWire.Result(id, true, "[]", ""));
+        BranchIsolatedNativeSdkWire.Result res = BranchIsolatedNativeSdkWire.decodeResult(resultBytes);
+        check(res.id.equals(id) && res.ok && "[]".equals(res.payloadJson));
+
+        reject(() -> BranchIsolatedNativeSdkWire.decodeStart(new byte[] { 0, 1, 2 }));
+        reject(() -> BranchIsolatedNativeSdkWire.encodeStart(
+            new BranchIsolatedNativeSdkWire.Start(id, "cloudstream", "a.B", "SEARCH", "movie", "", "", "", 1, new byte[BranchIsolatedNativeSdkWire.MAX_PACKAGE + 1])));
+        System.out.println("Native SDK wire: 6 checks passed");
+    }
+}
+''',encoding='utf-8')
+
+    (tests/'BranchNativeSdkIntegrationTest.java').write_text('''package com.nuvio.tv.core.universal;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/** End-to-end Java integration checks across inventory inspection and isolated IPC framing. */
+public final class BranchNativeSdkIntegrationTest {
+    static byte[] dex(String entrypoint, String sdkDescriptor) {
+        String[] names = {"L" + entrypoint.replace('.', '/') + ";", sdkDescriptor};
+        ByteBuffer b = ByteBuffer.allocate(320).order(ByteOrder.LITTLE_ENDIAN);
+        b.put("dex\\n035".getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+        b.putInt(32, 320).putInt(36, 112).putInt(40, 0x12345678);
+        b.putInt(56, 2).putInt(60, 112).putInt(64, 2).putInt(68, 120).putInt(96, 1).putInt(100, 128);
+        b.putInt(120, 0).putInt(124, 1).putInt(128, 0);
+        int off = 160;
+        for (int i = 0; i < names.length; i++) {
+            byte[] s = names[i].getBytes(StandardCharsets.US_ASCII);
+            b.putInt(112 + i * 4, off); b.position(off); b.put((byte) s.length).put(s).put((byte) 0); off = b.position();
+        }
+        return b.array();
+    }
+
+    static byte[] pkg(String manifestJson, byte[] dexBytes) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream z = new ZipOutputStream(out)) {
+            z.putNextEntry(new ZipEntry("manifest.json"));
+            z.write(manifestJson.getBytes(StandardCharsets.UTF_8));
+            z.closeEntry();
+            z.putNextEntry(new ZipEntry("classes.dex"));
+            z.write(dexBytes);
+            z.closeEntry();
+        }
+        return out.toByteArray();
+    }
+
+    static void check(boolean v) { if (!v) throw new AssertionError(); }
+
+    @org.junit.Test public void integrationChecks() throws Exception { main(new String[0]); }
+
+    public static void main(String[] args) throws Exception {
+        byte[] cs3 = pkg("{\\"name\\":\\"CS Sample\\",\\"version\\":1,\\"pluginClassName\\":\\"sample.CsPlugin\\"}",
+            dex("sample.CsPlugin", "Lcom/lagradost/cloudstream3/MainAPI;"));
+        BranchNativePackageInventory csInv = BranchNativePackageInventory.inspect(cs3);
+        check(csInv.definesEntrypoint("sample.CsPlugin") && csInv.sdkFamilies.contains("CloudStream SDK") && !csInv.nativeLibraries);
+
+        byte[] flx = pkg("{\\"id\\":\\"fx1\\",\\"name\\":\\"FX Sample\\",\\"versionCode\\":1,\\"versionName\\":\\"1.0\\",\\"providerClassName\\":\\"sample.FxProvider\\"}",
+            dex("sample.FxProvider", "Lcom/flixclusive/provider/Provider;"));
+        BranchNativePackageInventory flxInv = BranchNativePackageInventory.inspect(flx);
+        check(flxInv.definesEntrypoint("sample.FxProvider") && flxInv.sdkFamilies.contains("Flixclusive SDK") && !flxInv.nativeLibraries);
+
+        String[] ops = {"CATALOG", "SEARCH", "META", "EPISODES", "STREAM"};
+        for (String op : ops) {
+            UUID id = UUID.randomUUID();
+            byte[] start = BranchIsolatedNativeSdkWire.encodeStart(
+                new BranchIsolatedNativeSdkWire.Start(id, "cloudstream", "sample.CsPlugin", op, "series", "q", "r", "e", 1, cs3));
+            BranchIsolatedNativeSdkWire.Start decoded = BranchIsolatedNativeSdkWire.decodeStart(start);
+            check(op.equals(decoded.operation) && decoded.packageBytes.length == cs3.length);
+        }
+
+        UUID id = UUID.randomUUID();
+        byte[] postFetch = BranchIsolatedNativeSdkWire.encodeFetch(
+            new BranchIsolatedNativeSdkWire.Fetch(id, 1, "https://example.invalid/api", "POST",
+                Collections.singletonMap("Content-Type", "application/json"), "{\\"k\\":\\"v\\"}"));
+        BranchIsolatedNativeSdkWire.Fetch decodedFetch = BranchIsolatedNativeSdkWire.decodeFetch(postFetch);
+        check("POST".equals(decodedFetch.method) && "{\\"k\\":\\"v\\"}".equals(decodedFetch.body));
+        System.out.println("Native SDK integration: 4 checks passed");
+    }
+}
+''',encoding='utf-8')
 
 
 def main():
@@ -4157,7 +5962,8 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_network(m)
     integrate_genesis_provider_bridges(m)
     integrate_genesis_native_inspection(m)
-    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge, ranked playback recovery and network budget, CloudStream/Flixclusive/Luna author-provided HTTP bridge routes; bounded local .cs3/.flx package inspection (no native execution); Android compile, native ecosystem runtime coverage, device verification and signing continuity pending'},indent=2))
+    integrate_genesis_native_sdk_runtime(m)
+    (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge, ranked playback recovery and network budget, CloudStream/Flixclusive/Luna author-provided HTTP bridge routes; bounded local .cs3/.flx package inspection and isolated native SDK runtime (:branch_native_sdk_worker) with CloudStream/Flixclusive compat shims; Android compile, real native extension device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
 if __name__=='__main__': main()
