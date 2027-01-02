@@ -2634,6 +2634,12 @@ internal object BranchGenesisMedia {
     }
 }
 ''',encoding='utf-8')
+    # Data Saver must cap automatic quality even when a 4K maximum is configured.
+    change(ranking,'        val lines = when (settings.resolutionLimit) {','        val requestedLines = when (settings.resolutionLimit) {')
+    change(ranking,'                if (saveData) min(aim, 1080) else aim','                aim')
+    change(ranking,'        val explicitLimit = if (settings.resolutionLimit == SmartResolutionLimit.P1080) 1080 else null',
+           '''        val lines = if (saveData) min(requestedLines, 1080) else requestedLines
+        val explicitLimit = if (settings.resolutionLimit == SmartResolutionLimit.P1080) 1080 else null''')
     change(ranking,'    val languages: List<String> = emptyList(),',
            '    val languages: List<String> = emptyList(),\n    val subtitleTargets: List<String> = emptyList(),')
     change(ranking,'            languages = runCatching { SmartLanguageReader.preferredLanguages() }.getOrDefault(emptyList()),',
@@ -2715,6 +2721,24 @@ class BranchGenesisMediaTest {
         assertEquals(1.0, BranchGenesisMedia.subtitleBonus(stream, listOf("en", "mr")))
         assertEquals(0.0, BranchGenesisMedia.subtitleBonus(stream, emptyList()))
         assertEquals(0.0, BranchGenesisMedia.subtitleBonus(stream, listOf("en")))
+    }
+
+    @Test fun dataSaverCapsAutomatic4kButWifiKeeps4k() {
+        val device = SmartDeviceProfile(
+            screen = SmartScreenInfo(
+                longSidePx = 3840, shortSidePx = 2160, hdrFormats = emptySet(),
+                hevcHardware = true, av1Hardware = true, decodes4k = true,
+                externalDisplay = false, isTablet = false,
+            ),
+            onWifi = false, memoryMb = 7680,
+        )
+        val settings = SmartStreamSettings(resolutionLimit = SmartResolutionLimit.P4K, mobileData = SmartMobileData.SAVE_DATA)
+        val cellular = SmartStreamRanking.target(device, settings)
+        val wifi = SmartStreamRanking.target(device.copy(onWifi = true), settings)
+        assertEquals(1080, cellular.lines)
+        assertEquals(2160, wifi.lines)
+        assertEquals(listOf(720, 1080), BranchGenesisMedia.forDevice(listOf(2160, 720, 1080), cellular) { it })
+        assertEquals(listOf(2160, 720, 1080), BranchGenesisMedia.forDevice(listOf(2160, 720, 1080), wifi) { it })
     }
 
     @Test fun fallbackAndManualChoices() {
