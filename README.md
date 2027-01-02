@@ -5,11 +5,14 @@
 <p>
   <a href="https://github.com/dhananjay3232/Branch-TV/releases"><img alt="Download APKs" src="https://img.shields.io/badge/DOWNLOAD-APK_RELEASES-42dca5?style=for-the-badge&logo=android&logoColor=white"></a>
   <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423"><img alt="Published test build 14: passed" src="https://img.shields.io/badge/RELEASE_BUILD_14-PASSED-177b59?style=for-the-badge&logo=githubactions&logoColor=white"></a>
-  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321"><img alt="Mobile build 15: compilation failed" src="https://img.shields.io/badge/MOBILE_BUILD_15-FAILED-b64b46?style=for-the-badge&logo=githubactions&logoColor=white"></a>
+  <a href="https://github.com/dhananjay3232/Branch-TV/actions/runs/53299437062"><img alt="Mobile run 20: compile passed" src="https://img.shields.io/badge/MOBILE_RUN_20-COMPILE_PASSED-177b59?style=for-the-badge&logo=githubactions&logoColor=white"></a>
+  <img alt="28 source formats" src="https://img.shields.io/badge/SOURCE_FORMATS-28-38bdf8?style=for-the-badge">
   <a href="https://github.com/gadgetcue/NuvioTV-Cinema/blob/c2e9d36075b2756ee08bafc6c1bf9cf9419ba129/LICENSE"><img alt="Upstream GPLv3" src="https://img.shields.io/badge/LICENSE-GPL--3.0-805ad5?style=for-the-badge"></a>
 </p>
 
 [Downloads](#download-branch) · [Experience](#the-branch-experience) · [Engine](#how-the-giant-engine-works) · [Compatibility](#source-compatibility) · [Build](#build-and-verification) · [Credits](#credits--license)
+
+**28 source formats · Extension Store · Giant Engine · FR-Badges · Isolated native SDK runtime · Made by Dhananjay**
 
 </div>
 
