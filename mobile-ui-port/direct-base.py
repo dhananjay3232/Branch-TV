@@ -2259,6 +2259,167 @@ class GenesisProviderSchedulerTest {
 }
 ''',encoding='utf-8')
 
+def integrate_genesis_sources(m):
+    root=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams'
+    repo=root/'StreamsRepository.kt'
+    screen=root/'StreamsScreen.kt'
+    change(root/'StreamModels.kt','    val smartAutoPlaySearch: SmartAutoPlaySearch? = null,',
+           '''    val smartAutoPlaySearch: SmartAutoPlaySearch? = null,
+    val branchOrigins: Map<String, String> = emptyMap(),''')
+    (root/'BranchGenesisSources.kt').write_text('''package com.nuvio.app.features.streams
+
+internal object BranchGenesisSources {
+    private val publicTitle = Regex("tt[0-9]+(:[0-9]+:[0-9]+)?")
+    fun expandEmbedded(id: String, nativeServer: Boolean) = !nativeServer && publicTitle.matches(id)
+
+    fun addonOrigin(url: String) =
+        if (url.startsWith("https://branch-local.invalid/")) "Branch" else "Stremio"
+
+    private fun origin(state: StreamsUiState, group: AddonStreamGroup) =
+        state.branchOrigins[group.addonId] ?: when {
+            group.isLocalDownload -> "Downloads"
+            group.addonId == "embedded" -> "Embedded"
+            else -> "Other"
+        }
+
+    fun counts(state: StreamsUiState): Map<String, Int> {
+        val result = linkedMapOf<String, Int>()
+        for (group in state.groups) {
+            val key = origin(state, group)
+            result[key] = (result[key] ?: 0) + group.streams.size
+        }
+        return result
+    }
+
+    fun select(state: StreamsUiState, app: String?): StreamsUiState {
+        if (app == null) return state
+        val subset = state.groups.filter { origin(state, it) == app }
+        return state.copy(
+            groups = subset,
+            activeAddonIds = subset.mapTo(mutableSetOf()) { it.addonId },
+            isAnyLoading = subset.any { it.isLoading },
+            selectedFilter = state.selectedFilter?.takeIf { id ->
+                subset.chipGroups().any { it.addonId == id }
+            },
+        )
+    }
+}
+''',encoding='utf-8')
+    change(repo,'    private var activeRequestKey: String? = null',
+           '''    private var activeRequestKey: String? = null
+    private var activeSources: Pair<List<*>, PluginsUiState>? = null''')
+    key, = [line for line in repo.read_text().splitlines() if line.startswith('        val requestKey = ')]
+    change(repo,key,'''        val profileAtLoad = ProfileRepository.activeProfileId
+        val addonSnapshot = AddonRepository.uiState.value.addons
+        val sources = addonSnapshot to pluginUiState
+        val requestKey = "$profileAtLoad::$requestToken::$parentMetaId"''')
+    change(repo,'            activeRequestKey == requestKey &&',
+           '            activeRequestKey == requestKey && activeSources == sources &&')
+    change(repo,'        activeRequestKey = requestKey',
+           '''        val refreshSources = forceRefresh || (activeSources != null && activeSources != sources)
+        activeSources = sources
+        activeRequestKey = requestKey''')
+    change(repo,'        val embeddedStreams = MetaDetailsRepository.findEmbeddedStreams(videoId)',
+           '''        var embeddedGroup: AddonStreamGroup? = null
+        val embeddedStreams = MetaDetailsRepository.findEmbeddedStreams(videoId)''')
+    s=repo.read_text()
+    start=s.index('            val finalGroups = listOfNotNull(downloadedGroup, cloudGroup, presentedGroup)')
+    old=s[start:s.index('\n        }\n\n        val isNativeServerRequest',start)]
+    change(repo,old,'''            if (!BranchGenesisSources.expandEmbedded(videoId, ServerStreams.isNativeRequest(videoId))) {
+''' + '\n'.join('    '+line for line in old.splitlines()) + '''
+            }
+            embeddedGroup = presentedGroup''')
+    change(repo,'else AddonRepository.uiState.value.addons.enabledAddons()', 'else addonSnapshot.enabledAddons()')
+    change(repo,'val localGroups = listOfNotNull(downloadedGroup, cloudGroup)',
+           'val localGroups = listOfNotNull(downloadedGroup, cloudGroup, embeddedGroup)')
+    change(repo,'val initialGroups = listOfNotNull(downloadedGroup, cloudGroup) + placeholderGroups',
+           '''val initialGroups = listOfNotNull(downloadedGroup, cloudGroup, embeddedGroup) + placeholderGroups
+        val origins = buildMap<String, String> {
+            streamAddons.forEach { put(it.addonId, BranchGenesisSources.addonOrigin(it.manifestUrl)) }
+            pluginProviderGroups.forEach { put(it.addonId, "Nuvio") }
+            serverSources.forEach { put(it.addonId, "Servers") }
+            usenetSource?.let { put(it.addonId, "Usenet") }
+            cloudGroup?.let { put(it.addonId, "Cloud") }
+        }''')
+    change(repo,'            groups = initialGroups,','            groups = initialGroups,\n            branchOrigins = origins,')
+    change(repo,'''                profileId = ProfileRepository.activeProfileId,
+                targets = searchTargets,
+                forceRefresh = forceRefresh,''','''                profileId = profileAtLoad,
+                targets = searchTargets,
+                forceRefresh = refreshSources,''')
+    change(repo,'    fun clear() {','    fun clear() {\n        activeSources = null')
+    change(screen,'                    ProviderFilterRow(\n                        groups = uiState.groups,',
+           '''                    var chosenApp by remember(uiState.requestToken) { mutableStateOf<String?>(null) }
+                    val counts = remember(uiState.groups, uiState.branchOrigins) {
+                        BranchGenesisSources.counts(uiState)
+                    }
+                    val activeApp = chosenApp?.takeIf { it in counts }
+                    val scoped = remember(uiState, activeApp) { BranchGenesisSources.select(uiState, activeApp) }
+                    if (counts.isNotEmpty()) {
+                        androidx.compose.foundation.lazy.LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val apps = listOf<String?>(null) + counts.keys
+                            items(count = apps.size) { index ->
+                                val app = apps[index]
+                                val number = if (app == null) counts.values.sum() else counts[app] ?: 0
+                                androidx.compose.material3.FilterChip(
+                                    selected = activeApp == app,
+                                    onClick = {
+                                        StreamsRepository.selectFilter(null)
+                                        chosenApp = app
+                                    },
+                                    label = { Text((app ?: "All Apps") + " · " + number) },
+                                )
+                            }
+                        }
+                    }
+                    ProviderFilterRow(
+                        groups = scoped.groups,''')
+    change(screen,'                        selectedFilter = uiState.selectedFilter,',
+           '                        selectedFilter = scoped.selectedFilter,')
+    for prefix in ('listState = ', 'val listUiState = '):
+        change(screen,prefix+'rememberStreamSearchResult(uiState, searchQuery, showSearchField)',
+               prefix+'rememberStreamSearchResult(scoped, searchQuery, showSearchField)')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    (tests/'BranchGenesisSourcesTest.kt').write_text('''package com.nuvio.app.features.streams
+
+import kotlin.test.*
+
+class BranchGenesisSourcesTest {
+    @Test fun publicTitlesOnly() {
+        assertTrue(BranchGenesisSources.expandEmbedded("tt0123456:1:3", false))
+        assertFalse(BranchGenesisSources.expandEmbedded("tt0123456", true))
+        assertFalse(BranchGenesisSources.expandEmbedded("private:server:123", false))
+    }
+
+    @Test fun filterByOriginWithoutLosingTheOriginalGroups() {
+        val state = StreamsUiState(
+            groups = listOf(
+                AddonStreamGroup("Same", "one", emptyList(), isLoading = true),
+                AddonStreamGroup("Same", "two", emptyList()),
+            ),
+            selectedFilter = "one",
+            branchOrigins = mapOf("one" to "Branch", "two" to "Stremio"),
+        )
+        val subset = BranchGenesisSources.select(state, "Stremio")
+        assertEquals(listOf("two"), subset.groups.map { it.addonId })
+        assertNull(subset.selectedFilter)
+        assertFalse(subset.isAnyLoading)
+        assertEquals(2, BranchGenesisSources.counts(state).size)
+        assertSame(state, BranchGenesisSources.select(state, null))
+    }
+}
+''',encoding='utf-8')
+
+    # Rejoin the shared search when returning from playback with unfinished groups.
+    change(repo, '    fun cancelLoading() {', '''    fun cancelLoading() {
+        if (_uiState.value.isAnyLoading) activeRequestKey = null''')
+    # Reject stale source completions after a switch.
+    change(repo,'            ).collect { completion ->','''            ).collect { completion ->
+                if (profileAtLoad != ProfileRepository.activeProfileId || kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == false) return@collect''')
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -2413,6 +2574,7 @@ class BranchMobileHost(context: Context) {
     integrate_extension_store(m)
     integrate_repository_store(m)
     integrate_genesis_scheduler(m)
+    integrate_genesis_sources(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
