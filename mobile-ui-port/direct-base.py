@@ -4109,6 +4109,8 @@ internal object BranchAuthorizedNativeSdk {
             is Adapter.NativeSdk->if(op in nativeOps(type))a.origins.firstOrNull() else null''')
     change(extension,'        fun origins()=adapters.flatMap{(_,a)->when(a){is Adapter.Rest->a.routes.values;is Adapter.Stremio->listOf(a.base)}}.map{BranchOriginPolicy.origin(BranchOriginPolicy.http(it))}.toSet()','        fun origins()=adapters.flatMap{(_,a)->when(a){is Adapter.Rest->a.routes.values;is Adapter.Stremio->listOf(a.base);is Adapter.NativeSdk->a.origins}}.map{BranchOriginPolicy.origin(BranchOriginPolicy.http(it))}.toSet()')
     change(extension,'        val operations get()=adapters.flatMap{(t,a)->when(a){is Adapter.Rest->a.routes.keys;is Adapter.Stremio->supported(t,a)}}.toSet()','        val operations get()=adapters.flatMap{(t,a)->when(a){is Adapter.Rest->a.routes.keys;is Adapter.Stremio->supported(t,a);is Adapter.NativeSdk->nativeOps(t)}}.toSet()')
+    change(extension,'                is BranchExtensionModule.Adapter.Stremio->stremio(it,a,request)','''                is BranchExtensionModule.Adapter.Stremio->stremio(it,a,request)
+                is BranchExtensionModule.Adapter.NativeSdk->error("Native SDK execution is handled by the isolated worker")''')
     change(extension,'    private fun supported(type:String,a:Adapter.Stremio)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.META,BranchProviderOperation.STREAM)+','''    private fun nativeOps(type:String)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.SEARCH,BranchProviderOperation.META,BranchProviderOperation.STREAM)+
         (if(type=="series")setOf(BranchProviderOperation.EPISODES)else emptySet())
     private fun supported(type:String,a:Adapter.Stremio)=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.META,BranchProviderOperation.STREAM)+''')
@@ -5357,6 +5359,7 @@ internal class BranchAndroidNativeSdkTransport(context: Context) {
                 if (left <= 0 || !active() || failed.get()) return null
                 if (signal.await(minOf(left, 25), TimeUnit.MILLISECONDS)) return result.get()
             }
+            @Suppress("UNREACHABLE_CODE") null
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt(); null
         } finally {
@@ -5514,7 +5517,7 @@ internal class BranchSignedNativeSdkSession(
             "Provider: ${manifest.providerId}",
             "Format: ${BranchAuthorizedNativeSdk.label(manifest.format) ?: manifest.format.key}",
             "Allowed origins: ${manifest.origins.joinToString()}"
-        ).joinToString("\\n"))
+        ).joinToString("\\n"), review.updateCandidate != null)
     }
     fun cleanupNativePackage(profile: Int, sha256: String) { engine.nativeSdkPackages.remove(profile, sha256) }
     fun removeProfile(profile: Int) { m3u.removeProfile(profile); personal.removeProfile(profile); vault.removeProfile(profile); engine.nativeSdkPackages.removeProfile(profile) }''')
