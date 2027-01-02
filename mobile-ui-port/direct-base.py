@@ -636,6 +636,7 @@ import com.nuvio.app.core.ui.NuvioInputField
 import com.nuvio.app.core.ui.NuvioSurfaceCard
 import com.nuvio.app.features.plugins.AddPluginRepositoryResult
 import com.nuvio.app.features.plugins.PluginRepository
+import com.nuvio.app.features.streams.BranchGenesisSources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
@@ -921,23 +922,30 @@ private fun BranchExtensionStore() {
                     Text("Refreshes live add-on manifests and plugin repositories. Signed packages require re-import of the new signed version.")
                 }
                 if (addons.addons.isEmpty() && plugins.repositories.isEmpty()) Text("No installed sources in this profile.")
-                addons.addons.forEach { addon ->
-                    NuvioSurfaceCard {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(addon.displayTitle, style = MaterialTheme.typography.titleMedium)
-                            Text("Add-on · ${addon.manifest?.version ?: "Version unavailable"}")
-                            addon.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                            if (addon.isRefreshing) Text("Refreshing…")
-                            if (updating) OutlinedButton(enabled = !addon.isRefreshing, onClick = { AddonRepository.refreshAddon(addon.manifestUrl,true) }) { Text("Refresh manifest") }
-                            else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Enabled", modifier = Modifier.weight(1f))
-                                    Switch(checked = addon.enabled, onCheckedChange = { AddonRepository.setAddonEnabled(addon.manifestUrl,it) })
+                val installedByApp = addons.addons.groupBy { BranchGenesisSources.addonOrigin(it.manifestUrl) }.entries.sortedBy { it.key }
+                installedByApp.forEach { (ecosystem, entries) ->
+                    Text("$ecosystem · ${entries.size}", style = MaterialTheme.typography.titleMedium)
+                    entries.forEach { addon ->
+                        NuvioSurfaceCard {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(addon.displayTitle, style = MaterialTheme.typography.titleMedium)
+                                Text("$ecosystem · ${addon.manifest?.version ?: "Version unavailable"}")
+                                addon.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                                if (addon.isRefreshing) Text("Refreshing…")
+                                if (updating) OutlinedButton(enabled = !addon.isRefreshing, onClick = { AddonRepository.refreshAddon(addon.manifestUrl,true) }) { Text("Refresh manifest") }
+                                else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Enabled", modifier = Modifier.weight(1f))
+                                        Switch(checked = addon.enabled, onCheckedChange = { AddonRepository.setAddonEnabled(addon.manifestUrl,it) })
+                                    }
+                                    TextButton(onClick = { remove = addon.manifestUrl to false }) { Text("Uninstall") }
                                 }
-                                TextButton(onClick = { remove = addon.manifestUrl to false }) { Text("Uninstall") }
                             }
                         }
                     }
+                }
+                if (plugins.repositories.isNotEmpty()) {
+                    Text("Nuvio · ${plugins.repositories.size} repositories", style = MaterialTheme.typography.titleMedium)
                 }
                 plugins.repositories.forEach { repo ->
                     NuvioSurfaceCard {
@@ -2745,7 +2753,8 @@ def integrate_genesis_origins(m):
         if (!manifestUrl.startsWith("https://branch-local.invalid/")) return null
         val id = profile() ?: return null
         val base = manifestUrl.trimEnd('/').removeSuffix("/manifest.json")
-        if (!registered(base)) return null
+        // Read display metadata for disabled installed add-ons too; execution still uses allowed().
+        if (AddonRepository.uiState.value.addons.none { it.manifestUrl.trimEnd('/') == "$base/manifest.json" }) return null
         return originStore(id)?.getString(originKey(base), null)
     }''')
     change(runtime,'            keep = result is AddAddonResult.Success',
