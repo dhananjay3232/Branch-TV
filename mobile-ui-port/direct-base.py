@@ -2136,6 +2136,129 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
     supabaseFallbackUrl.set(resolvedSupabaseFallbackUrl)''')
 
 
+def integrate_genesis_scheduler(m):
+    """Install the mobile-only first Genesis module over the existing real stream execution paths."""
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams'
+    scheduler=common/'BranchGenesisScheduler.kt'
+    assert not scheduler.exists()
+    scheduler.write_text('''package com.nuvio.app.features.streams
+
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+/** Shared provider admission control. Existing sessions own result caching and cancellation.
+ * No independent background service, credentials, or network client is introduced.
+ */
+internal class GenesisProviderScheduler(maxConcurrent: Int) {
+    private val permits = Semaphore(maxConcurrent)
+    suspend fun <T> execute(block: suspend () -> T): T = permits.withPermit { block() }
+}
+
+internal object BranchGenesisScheduler {
+    // Shared across current, next-episode and player source searches.
+    private val providers = GenesisProviderScheduler(maxConcurrent = 6)
+    suspend fun <T> execute(block: suspend () -> T): T = providers.execute(block)
+}
+''',encoding='utf-8')
+    sessions=common/'StreamSearchSessions.kt'
+    change(sessions,'    targets.streamAddons.forEach { addon ->\n        launch {\n            val url = buildAddonResourceUrl(','''    targets.streamAddons.forEach { addon ->
+        launch {
+            BranchGenesisScheduler.execute {
+            val url = buildAddonResourceUrl(''')
+    change(sessions,'            onCompletion(StreamLoadCompletion.Addon(group.withDebridAvailability()))\n        }','''            onCompletion(StreamLoadCompletion.Addon(group.withDebridAvailability()))
+            }
+        }''')
+    change(sessions,'        launch { onCompletion(StreamLoadCompletion.Addon(source.load())) }','''        launch {
+            BranchGenesisScheduler.execute { onCompletion(StreamLoadCompletion.Addon(source.load())) }
+        }''')
+    # Keep the existing per-plugin slots and pause policy. Only hold the shared
+    # permit while executing, never while a plugin search is parked for playback.
+    change(sessions,'                    PluginRepository.executeScraper(\n','''                    BranchGenesisScheduler.execute {
+                    PluginRepository.executeScraper(
+''')
+    change(sessions,'                    )\n                }\n                onCompletion(completion)','''                    )
+                    }
+                }
+                onCompletion(completion)''')
+    # A previous provider remains available for resume/ranking, but does not hide
+    # other sources when opening the existing Stream Selection screen.
+    screen=common/'StreamsScreen.kt'
+    change(screen,'    var preferredFilterApplied by remember(videoId) { mutableStateOf(false) }\n','')
+    change(screen,'''    val storedProgress = if (startFromBeginning) {
+        null
+    } else {
+        episodeProgress
+    }
+''','')
+    change(screen,'''        StreamsRepository.load(
+            type = type,''','''        StreamsRepository.selectFilter(null)
+        StreamsRepository.load(
+            type = type,''')
+    change(screen,'''    LaunchedEffect(uiState.groups, storedProgress?.providerAddonId, preferredFilterApplied) {
+        if (preferredFilterApplied) return@LaunchedEffect
+        val preferredAddonId = storedProgress?.providerAddonId ?: return@LaunchedEffect
+        if (uiState.groups.any { it.addonId == preferredAddonId }) {
+            StreamsRepository.selectFilter(preferredAddonId)
+            preferredFilterApplied = true
+        }
+    }
+
+''','')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    tests.mkdir(parents=True,exist_ok=True)
+    (tests/'GenesisProviderSchedulerTest.kt').write_text('''package com.nuvio.app.features.streams
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class GenesisProviderSchedulerTest {
+    @Test fun boundsAndCompletesAllQueuedJobs() = runTest {
+        val scheduler = GenesisProviderScheduler(2)
+        val release = CompletableDeferred<Unit>()
+        var active = 0
+        var peak = 0
+        var finished = 0
+        val jobs = List(8) {
+            launch {
+                scheduler.execute {
+                    active++
+                    peak = maxOf(peak, active)
+                    try { release.await(); finished++ } finally { active-- }
+                }
+            }
+        }
+        runCurrent()
+        assertEquals(2, active)
+        release.complete(Unit)
+        jobs.forEach { it.join() }
+        assertEquals(2, peak)
+        assertEquals(8, finished)
+        assertEquals(0, active)
+    }
+
+    @Test fun releasesPermitAfterCancellationAndFailure() = runTest {
+        val scheduler = GenesisProviderScheduler(1)
+        val started = CompletableDeferred<Unit>()
+        val holding = launch {
+            scheduler.execute { started.complete(Unit); awaitCancellation() }
+        }
+        started.await()
+        holding.cancelAndJoin()
+        assertFailsWith<IllegalStateException> { scheduler.execute { error("test") } }
+        assertEquals(7, scheduler.execute { 7 })
+    }
+}
+''',encoding='utf-8')
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -2289,6 +2412,7 @@ class BranchMobileHost(context: Context) {
     integrate_mobile_video_splash(m,Path(__file__).resolve().parent/'splash'/'branch_mobile_splash.mp4')
     integrate_extension_store(m)
     integrate_repository_store(m)
+    integrate_genesis_scheduler(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
