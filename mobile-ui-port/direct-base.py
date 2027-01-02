@@ -2708,6 +2708,92 @@ class BranchGenesisMediaTest {
 ''',encoding='utf-8')
 
 
+def integrate_genesis_origins(m):
+    # Reuse the format already validated by the installer. Never infer support from a plugin name.
+    host=m/'branchEngine/src/main/java/com/nuvio/tv/core/universal/BranchMobileHost.kt'
+    android=m/'composeApp/src/androidMain/kotlin/com/nuvio/app'
+    runtime=android/'core/network/BranchMobileRuntime.kt'
+    change(host,'register: suspend (String) -> Boolean','register: suspend (String, String) -> Boolean')
+    change(host,'engine.approveSignedPackage(review,allowUpdates && review.updateCandidate != null,active,register)',
+           '''engine.approveSignedPackage(review,allowUpdates && review.updateCandidate != null,active,
+            { base -> register(base, review.manifest.format.key) })''')
+    change(runtime,'    private val installMutex = Mutex()', '''    private val installMutex = Mutex()
+
+    // Store a format key only, scoped to the existing account/profile ID.
+    private fun originStore(id: Int) = app?.getSharedPreferences("branch_origins_v1_$id", Context.MODE_PRIVATE)
+    private fun originKey(base: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(base.trimEnd('/').toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun rememberFormat(id: Int, base: String, format: String) {
+        if (base.startsWith("https://branch-local.invalid/")) {
+            originStore(id)?.edit()?.putString(originKey(base), format)?.apply()
+        }
+    }
+    fun registeredFormat(manifestUrl: String): String? {
+        if (!manifestUrl.startsWith("https://branch-local.invalid/")) return null
+        val id = profile() ?: return null
+        val base = manifestUrl.trimEnd('/').removeSuffix("/manifest.json")
+        if (!registered(base)) return null
+        return originStore(id)?.getString(originKey(base), null)
+    }''')
+    change(runtime,'            keep = result is AddAddonResult.Success',
+           '''            keep = result is AddAddonResult.Success
+            if (keep) rememberFormat(id, source, native.key)''')
+    change(runtime,'        var registration: AddAddonResult? = null',
+           '''        var registration: AddAddonResult? = null
+        var origin: Pair<String,String>? = null''')
+    change(runtime,'engine.approveSigned(id,token,allowUpdates,{ profile()==id }) { base ->',
+           '''engine.approveSigned(id,token,allowUpdates,{ profile()==id }) { base, format ->
+                origin = base to format''')
+    change(runtime,'            if (success) registration ?:',
+           '''            if (success) origin?.let { (base, format) -> rememberFormat(id, base, format) }
+            if (success) registration ?:''')
+    change(runtime,'        runCatching { host?.remove(id,manifestUrl.removeSuffix("/manifest.json")) }',
+           '''        val base = manifestUrl.trimEnd('/').removeSuffix("/manifest.json")
+        runCatching { host?.remove(id,base) }.onSuccess {
+            originStore(id)?.edit()?.remove(originKey(base))?.apply()
+        }''')
+    change(runtime,'        runCatching { engine.removeProfile(id) }.onSuccess {',
+           '''        runCatching { engine.removeProfile(id) }.onSuccess {
+            originStore(id)?.edit()?.clear()?.apply()''')
+    common=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams'
+    change(common/'BranchGenesisSources.kt','if (url.startsWith("https://branch-local.invalid/")) "Branch" else "Stremio"',
+           '''if (url.startsWith("https://branch-local.invalid/")) formatName(branchRegisteredFormat(url)) else "Stremio"
+
+    fun formatName(key: String?): String = when (key?.lowercase()?.replace("_", "-")) {
+        "miru", "miru-js" -> "Miru"
+        "vega", "vega-js" -> "Vega"
+        "seanime", "seanime-js" -> "Seanime"
+        "sora", "sora-js" -> "Sora"
+        "luna", "luna-js" -> "Luna"
+        "mangayomi-js" -> "Mangayomi JS"
+        "mangayomi-dart" -> "Mangayomi Dart"
+        "syncler-express" -> "Syncler Express"
+        "syncler-kosmos" -> "Syncler Kosmos"
+        "moviebox", "moviebox-tv" -> "MovieBox"
+        "cloudstream", "cloudstream-cs3" -> "CloudStream"
+        "flixclusive" -> "Flixclusive"
+        "m3u", "m3u8" -> "M3U"
+        else -> "Branch"
+    }''')
+    for source,body in [
+        ('commonMain','expect fun branchRegisteredFormat(url: String): String?'),
+        ('androidMain','actual fun branchRegisteredFormat(url: String): String? = com.nuvio.app.core.network.BranchMobileRuntime.registeredFormat(url)'),
+        ('iosMain','actual fun branchRegisteredFormat(url: String): String? = null'),
+    ]:
+        path=m/'composeApp/src'/source/'kotlin/com/nuvio/app/features/streams/BranchRegisteredFormat.kt'
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text('package com.nuvio.app.features.streams\n\ninternal '+body+'\n',encoding='utf-8')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams'
+    change(tests/'BranchGenesisSourcesTest.kt','    @Test fun publicTitlesOnly() {','''    @Test fun formatsUseOnlyKnownKeys() {
+        assertEquals("Branch", BranchGenesisSources.formatName(null))
+        assertEquals("Branch", BranchGenesisSources.formatName("untrusted-miru-name"))
+        assertEquals("Mangayomi JS", BranchGenesisSources.formatName("MANGAYOMI_JS"))
+        assertEquals("Stremio", BranchGenesisSources.addonOrigin("https://example.invalid/manifest.json"))
+    }
+
+    @Test fun publicTitlesOnly() {''')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -2864,6 +2950,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_scheduler(m)
     integrate_genesis_sources(m)
     integrate_genesis_media(m)
+    integrate_genesis_origins(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
