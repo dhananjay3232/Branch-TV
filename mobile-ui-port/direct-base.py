@@ -2909,6 +2909,110 @@ def integrate_genesis_origins(m):
     @Test fun publicTitlesOnly() {''')
 
 
+def integrate_genesis_catalog_keys(m):
+    root=m/'composeApp/src/commonMain/kotlin/com/nuvio/app/features'
+    (root/'catalog/BranchCatalogKeys.kt').write_text('''package com.nuvio.app.features.catalog
+
+/** Preserve the first catalog's legacy preference key and give every separately
+ * configured source its own key. The URL itself is never embedded in a key.
+ */
+internal fun branchCatalogInstanceKeys(identities: List<Pair<String, String>>): List<String> {
+    val reserved = identities.mapTo(mutableSetOf()) { it.first }
+    val used = mutableSetOf<String>()
+    val allocated = mutableMapOf<Pair<String, String>, String>()
+    return identities.map { identity ->
+        allocated.getOrPut(identity) {
+            val (base, url) = identity
+            if (used.add(base)) base else {
+                // Same stable 64-bit signature style as existing catalog cache descriptors.
+                var hash = -3750763034362895579L
+                url.forEach { hash = (hash xor it.code.toLong()) * 1099511628211L }
+                val prefix = "$base:branch:${hash.toULong().toString(16)}"
+                var candidate = prefix
+                var suffix = 1
+                while (candidate in reserved || candidate in used) candidate = "$prefix:${suffix++}"
+                used.add(candidate)
+                candidate
+            }
+        }
+    }
+}
+''',encoding='utf-8')
+    home=root/'home/HomeCatalogDefinitions.kt'
+    change(home,'import com.nuvio.app.features.catalog.supportsPagination','''import com.nuvio.app.features.catalog.supportsPagination
+import com.nuvio.app.features.catalog.branchCatalogInstanceKeys''')
+    change(home,'    }.distinctBy(HomeCatalogDefinition::key) + ServerCatalog.homeDefinitions()','''    }.let { definitions ->
+        val keys = branchCatalogInstanceKeys(definitions.map { it.key to it.manifestUrl })
+        definitions.mapIndexed { index, definition -> definition.copy(key = keys[index]) }
+            .distinctBy(HomeCatalogDefinition::key)
+    } + ServerCatalog.homeDefinitions()''')
+    search=root/'search/SearchRepository.kt'
+    change(search,'import com.nuvio.app.features.catalog.supportsPagination','''import com.nuvio.app.features.catalog.supportsPagination
+import com.nuvio.app.features.catalog.branchCatalogInstanceKeys''')
+    change(search,'''                    SearchCatalogRequest(
+                        addon = addon,
+                        catalogId = catalog.id,''','''                    SearchCatalogRequest(
+                        addon = addon,
+                        sectionKey = "${manifest.id}:search:${catalog.type}:${catalog.id}:${query.lowercase()}",
+                        catalogId = catalog.id,''')
+    change(search,'''        }
+
+    private fun buildDiscoverSources''','''        }.let { requests ->
+            val keys = branchCatalogInstanceKeys(requests.map { it.sectionKey to it.addon.manifestUrl })
+            requests.mapIndexed { index, request -> request.copy(sectionKey = keys[index]) }
+                .distinctBy { it.sectionKey }
+        }
+
+    private fun buildDiscoverSources''')
+    change(search,'''        }
+
+    private suspend fun SearchCatalogRequest.toSection''','''        }.let { catalogs ->
+            val keys = branchCatalogInstanceKeys(catalogs.map { it.key to it.manifestUrl })
+            catalogs.mapIndexed { index, catalog -> catalog.copy(key = keys[index]) }
+                .distinctBy { it.key }
+        }
+
+    private suspend fun SearchCatalogRequest.toSection''')
+    change(search,'            key = "${manifest.id}:search:$type:$catalogId:${query.lowercase()}",','            key = sectionKey,')
+    change(search,'''private data class SearchCatalogRequest(
+    val addon: ManagedAddon,''','''private data class SearchCatalogRequest(
+    val addon: ManagedAddon,
+    val sectionKey: String,''')
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/catalog'
+    tests.mkdir(parents=True,exist_ok=True)
+    (tests/'BranchCatalogKeysTest.kt').write_text('''package com.nuvio.app.features.catalog
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+
+class BranchCatalogKeysTest {
+    @Test fun preservesLegacyKeyAndSeparatesConfiguredSources() {
+        val base = "same:movie:popular"
+        val first = base to "https://one.invalid/manifest.json?token=private-one"
+        val second = base to "https://two.invalid/manifest.json?token=private-two"
+        val input = listOf(first, second, first, "different:series:new" to first.second)
+        val keys = branchCatalogInstanceKeys(input)
+        assertEquals(base, keys[0])
+        assertNotEquals(keys[0], keys[1])
+        assertEquals(keys[0], keys[2])
+        assertEquals("different:series:new", keys[3])
+        assertEquals(keys, branchCatalogInstanceKeys(input))
+        assertFalse(keys.any { it.contains("private-") || it.contains("https://") })
+    }
+
+    @Test fun collisionWithReservedLegacyKeyDoesNotHideAnotherCatalog() {
+        val input = listOf("same" to "one", "same" to "two")
+        val extraKey = branchCatalogInstanceKeys(input)[1]
+        val keys = branchCatalogInstanceKeys(input + (extraKey to "three"))
+        assertEquals(3, keys.toSet().size)
+        assertEquals(extraKey, keys[2])
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -3066,6 +3170,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_sources(m)
     integrate_genesis_media(m)
     integrate_genesis_origins(m)
+    integrate_genesis_catalog_keys(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
