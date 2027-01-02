@@ -689,7 +689,7 @@ internal object BranchSourceDiscovery {
             s.contains('\\') || s.contains('@') || s.contains('#')) return false
         val host = s.substringAfter("https://").substringBefore('/').substringBefore('?')
         if (!host.matches(Regex("[A-Za-z0-9.-]+")) || !host.contains('.') ||
-            host.firstOrNull()?.isDigit() != false || host.endsWith(".local") ||
+            host.all { it.isDigit() || it == '.' } || host.endsWith(".local") ||
             host.endsWith(".localhost") || host.endsWith(".internal")) return false
         return s.substringBefore('?').endsWith("/manifest.json")
     }
@@ -879,7 +879,6 @@ private fun BranchExtensionStore() {
             "Store" -> {
                 NuvioInputField(value = query, onValueChange = { query = it; pageSize = 24 }, placeholder = "Search extensions or paste a source link")
                 val exactRepo = BranchSourceDiscovery.githubRepoName(query)
-                    ?.takeIf { group in listOf("All", "Stremio", "Nuvio") }
                 val pasted = if (exactRepo == null) branchStoreImportTarget(query, group, formats, AppFeaturePolicy.pluginsEnabled) else null
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(enabled = !discoveryBusy, onClick = { discover() }) { Text(if (discoveryBusy) "Searching…" else "Refresh sources") }
@@ -1489,8 +1488,7 @@ private val bundledSources = listOf''')
     var nativeRepository by remember { mutableStateOf<BranchRepositoryPreview?>(null) }
     var nativeReview by remember { mutableStateOf<BranchSignedReview?>(null) }
     var nativeRepositoryInput by rememberSaveable { mutableStateOf("") }
-    var nativeImport by rememberSaveable { mutableStateOf(false) }
-    DisposableEffect(Unit) { onDispose { cancelBranchSigned() } }''')
+    var nativeImport by rememberSaveable { mutableStateOf(false) }''')
     change(store,'    fun install(entry: BranchStoreEntry) {','''    fun openNativeRepository(url: String, selectSingle: Boolean = false) {
         if (installBusy) return
         installBusy = true
@@ -1594,13 +1592,23 @@ private val bundledSources = listOf''')
                         nativeRepository = null; installBusy = true
                         scope.launch {
                             var registered = 0
+                            var failed = 0
+                            var consent = 0
                             try {
                                 for (candidate in preview.candidates) {
-                                    val review = runCatching { prepareBranchCandidate(preview.token, candidate.index) }.getOrNull() ?: continue
-                                    val res = runCatching { approveBranchSigned(review.token, false) }.getOrNull()
-                                    if (res is AddAddonResult.Success) registered++
+                                    try {
+                                        val review = prepareBranchCandidate(preview.token, candidate.index)
+                                        when (approveBranchSigned(review.token, false)) {
+                                            is AddAddonResult.Success -> registered++
+                                            is AddAddonResult.TrackingConsentRequired -> consent++
+                                            is AddAddonResult.Error -> failed++
+                                        }
+                                    } catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { failed++ }
                                 }
-                                message = "Registered $registered of ${preview.candidates.size} provider(s)"
+                                message = "Registered $registered of ${preview.candidates.size} provider(s)" +
+                                    (if (failed > 0) "; $failed failed validation" else "") +
+                                    (if (consent > 0) "; $consent need tracking consent review" else "")
                             } finally {
                                 cancelBranchSigned()
                                 installBusy = false
@@ -3947,10 +3955,18 @@ internal object BranchAuthorizedHttpBridge {
                             pluginImport = pasted.plugin
                             repositoryInput = if (pasted.plugin) pasted.url else ""
                             tab = "Import Source"
-                            message = ""''','''                            val bridgeDescriptor = group in listOf("CloudStream","Flixclusive","Luna") &&
-                                pasted.url.startsWith("https://",true) && pasted.url.endsWith(".json",true) &&
-                                !pasted.url.endsWith("/manifest.json",true)
-                            if (bridgeDescriptor) {
+                            message = ""''','''                            val pastedPath = pasted.url.substringBefore('?').lowercase()
+                            val nativePackageLink = pastedPath.endsWith(".cs3") || pastedPath.endsWith(".flx")
+                            val bridgeDescriptor = !nativePackageLink && pasted.url.startsWith("https://",true) && (
+                                (group in listOf("CloudStream","Flixclusive","Luna","Syncler Kosmos","Mangayomi Dart") &&
+                                    pastedPath.endsWith(".json") && !pastedPath.endsWith("/manifest.json")) ||
+                                (group in listOf("Vega","Miru","Seanime","Sora","Luna","Mangayomi JS","Mangayomi Dart","Syncler Kosmos") &&
+                                    (pastedPath.endsWith(".js") || pastedPath.endsWith(".json"))))
+                            if (nativePackageLink) {
+                                nativeImport = true; pluginImport = false
+                                tab = "Import Source"
+                                message = "Native .cs3/.flx package link detected. Download the file, then use Inspect native extension (.cs3 / .flx) to review and install it in the isolated runtime."
+                            } else if (bridgeDescriptor) {
                                 nativeImport = true; pluginImport = false
                                 nativeRepositoryInput = pasted.url
                                 tab = "Import Source"
@@ -4081,6 +4097,13 @@ def integrate_genesis_native_sdk_runtime(m):
 
     # 1. Register isolated native SDK formats and shared capability list
     forms=core/'BranchUniversalCore.kt'
+    change(forms,'        fun find(key: String?) = keys[key]','''        fun find(key: String?) = keys[key] ?: when(key) {
+            "mangayomi-dart" -> BRANCH_DART
+            "cloudstream" -> CLOUDSTREAM_NATIVE
+            "flixclusive" -> FLIXCLUSIVE_NATIVE
+            "luna" -> LUNA_HTTP
+            else -> null
+        }''')
     change(forms,'    CLOUDSTREAM_HTTP("cloudstream-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),','''    CLOUDSTREAM_NATIVE("cloudstream-native",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
     FLIXCLUSIVE_NATIVE("flixclusive-native",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),
     CLOUDSTREAM_HTTP("cloudstream-http",BranchRuntimeFamily.EXTENSION_PROVIDER,setOf("movie","series"),null),''')
@@ -4138,7 +4161,7 @@ internal object BranchAuthorizedNativeSdk {
         }
         require(lines.first()==HEADER&&lines.size in 2..21)''')
     change(extension,'        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false','''        if(m.format in BranchAuthorizedHttpBridge.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.Rest})return false
-        if(m.format in BranchAuthorizedNativeSdk.formats && module.mediaTypes.any{module.adapter(it) !is Adapter.NativeSdk})return false''')
+        if(m.format in BranchAuthorizedNativeSdk.formats && module.mediaTypes.any{val a=module.adapter(it);a !is Adapter.NativeSdk||a.ecosystem!=BranchAuthorizedNativeSdk.ecosystem(m.format)})return false''')
 
     # 3. Bounded IPC wire protocol for Isolated Native SDK worker (Java for standalone unit verification + Kotlin interop)
     (core/'BranchIsolatedNativeSdkWire.java').write_text('''package com.nuvio.tv.core.universal;
@@ -5485,12 +5508,13 @@ internal class BranchSignedNativeSdkSession(
         val ops=setOf(BranchProviderOperation.CATALOG,BranchProviderOperation.SEARCH,BranchProviderOperation.META,BranchProviderOperation.EPISODES,BranchProviderOperation.STREAM)
         val manifest=BranchProviderManifest(1,"${BranchDirectJsImport.ID_PREFIX}${format.key}.${inv.sha256}","1.0.0",
             format,BranchRuntimeComponent.HTTP_JSON,1,1,BranchExtensionModule.ENTRYPOINT,origins.toList(),ops,hash,BranchDirectJsImport.KEY_ID)
+        val packageWasStored = nativeSdkPackages.load(profile,inv.sha256) != null
         nativeSdkPackages.save(profile,inv.sha256,bytes)
         val draft=BranchDirectJsImport.Draft(format,origins.first(),origins.first(),"movie")
         return try {
             installer.prepareLocal(profile,BranchDirectJsImport.Prepared(draft,manifest,artifact),localImportKey(),active)
         } catch (e: Exception) {
-            nativeSdkPackages.remove(profile,inv.sha256)
+            if (!packageWasStored) nativeSdkPackages.remove(profile,inv.sha256)
             throw e
         }
     }
@@ -5540,14 +5564,12 @@ internal class BranchSignedNativeSdkSession(
             val preview = installMutex.withLock {
                 withContext(Dispatchers.IO) { engine.prepareNativePackage(id, bytes, originOverride) { profile() == id } }
             }
-            val result = approveSigned(preview.token, false)
-            if (result !is AddAddonResult.Success) engine.cleanupNativePackage(id, sha256)
-            result
+            // Never delete the stored package here: the same sha may belong to an
+            // already-installed provider (reinstall/update or tracking consent).
+            approveSigned(preview.token, false)
         } catch (e: CancellationException) {
-            engine.cleanupNativePackage(id, sha256)
             throw e
         } catch (e: Exception) {
-            engine.cleanupNativePackage(id, sha256)
             AddAddonResult.Error(e.message ?: "Native package installation failed")
         }
     }

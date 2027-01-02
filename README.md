@@ -62,13 +62,14 @@ Classic and Grid layouts are mapped to Cinema by the source overlay. The separat
 
 ### Mobile development status
 
-Build #14 includes the mobile touch repair step. Subsequent source changes add responsive mobile navigation and settings, stream search and player touch improvements, account keyboard and source installer controls, and build-number/version-code display. These later changes are **not included in a verified new APK**.
+Build #14 includes the mobile touch repair step. Subsequent source changes add responsive mobile navigation and settings, stream search and player touch improvements, account keyboard and source installer controls, and build-number/version-code display. These later changes compiled successfully in mobile run #20 (2 Jan 2027, commit 13beb5f) as an unreleased diagnostics artifact; they are **not yet in a published, permanently-signed APK**, and physical-device testing is still pending.
 
 | Development milestone | Verified status |
 |:--|:--|
 | [Build #14](https://github.com/dhananjay3232/Branch-TV/actions/runs/53095396423) | Three test APKs published. |
 | [Build #15](https://github.com/dhananjay3232/Branch-TV/actions/runs/53108508321) | Mobile-only compile attempt failed; no new APK published. |
 | [Build #16](https://github.com/dhananjay3232/Branch-TV/actions/runs/53109538979) | Skipped. A Kotlin `NavigationBarItem` import correction was committed without rebuilding. |
+| Mobile run #20 (2 Jan 2027) | Direct-verify compile succeeded (6m 49s); 107 MB diagnostics artifact, unreleased and not permanently signed. Device testing pending. |
 | [Original mobile UI port](https://github.com/dhananjay3232/Branch-TV/actions/workflows/branch-mobile-original-ui.yml) | Manual, gated workflow added using the pinned GPL-licensed [NuvioMobile-Enhanced reference](https://github.com/luqmanfadlli/NuvioMobile-Enhanced/tree/cb565881e59ea8b144bb4e5a9be34c2659dc8167). No verified port build or visual parity is claimed. |
 | **Genesis Mobile Core (`direct-base.py`)** | Source-integrated isolated native SDK runtime (`:branch_native_sdk_worker`), CloudStream/Flixclusive compatibility shims & adapters, automatic sub-provider/repository registration, universal catalog & video/audio/subtitle metadata, cross-host playback recovery, and bounded DEX cache. Local `direct-base.py` integration + 18 Java checks passed; CI APK compilation & physical device testing pending. See [genesis-mobile-status.md](docs/genesis-mobile-status.md). |
 
@@ -153,7 +154,7 @@ The engine supports several distinct integration routes. A format appearing here
 | Subsonic / OpenSubsonic | User-configured music account. |
 | Branch packages | Signed HTTP, JS, native, WASM, Lua, Python, Dart and portable extension contracts. |
 
-The `BranchNativeFormat` enum declares 23 device-local routing formats. Existing add-on and plugin integration paths operate alongside this registry. An unsupported or incompatible extension cannot be made compatible simply by changing its file extension or URL.
+The `BranchNativeFormat` enum declares 28 device-local routing formats (23 base + CloudStream/Flixclusive/Luna HTTP bridges + CloudStream/Flixclusive native SDK). Existing add-on and plugin integration paths operate alongside this registry. An unsupported or incompatible extension cannot be made compatible simply by changing its file extension or URL.
 
 <details>
 <summary><strong>How to add a source</strong></summary>

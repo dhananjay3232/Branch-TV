@@ -19,7 +19,7 @@
 | Smart Playback Engine | 95% |
 | Smart Network Engine | 88% |
 | Optimization Engine | 92% |
-| APK Compilation | 0% (CI triggered, pending) |
+| APK Compilation | Compile verified in CI run #20 (2 Jan 2027); unreleased diagnostics artifact |
 | Physical Device Testing | 0% (pending APK) |
 | **Total (estimated)** | **92%** |
 
@@ -57,5 +57,5 @@
 | `BranchIsolatedNativeSdkWireTest` | 6/6 Passed |
 | `BranchNativeSdkIntegrationTest` | 4/4 Passed |
 | Local `direct-base.py` end-to-end integration (`NuvioMobile-Enhanced` + `NuvioTV-Cinema`) | Passed (`75` verified files) |
-| CI Mobile APK compilation (`direct-mobile-verify`) | Triggered (`2b6b7b4`), pending |
+| CI Mobile APK compilation (`direct-mobile-verify`) | Passed in run #20 (commit `13beb5f`, 6m 49s); diagnostics artifact only |
 | Physical Android device testing | Pending compiled APK |
