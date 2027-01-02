@@ -3306,6 +3306,160 @@ class BranchPlaybackQueueTest {
 """, encoding='utf-8')
 
 
+def integrate_genesis_recovery(m):
+    app=m/'composeApp/src/commonMain/kotlin/com/nuvio/app'
+    player=app/'features/player'
+    destination=app/'StreamDestination.kt'
+    # Carry only the remaining filtered "Play best" queue, not a fresh unfiltered search.
+    change(destination, '        isCurrent: () -> Boolean = { true },\n    ) {', '        isCurrent: () -> Boolean = { true },\n        branchRecoveryCandidates: List<StreamItem> = emptyList(),\n    ) {')
+    s=destination.read_text()
+    start=s.index('    fun openSelectedStream(')
+    end=s.index('    LaunchedEffect(reuseNavigated)', start)
+    block=s[start:end]
+    old='isCurrent = isCurrent,'
+    assert block.count(old)==5
+    import re
+    block=re.sub(r'(?m)^( +)isCurrent = isCurrent,$',r'\1isCurrent = isCurrent,\n\1branchRecoveryCandidates = branchRecoveryCandidates,',block)
+    old='            stream = stream,\n        )\n\n        // External players'
+    assert block.count(old)==1
+    block=block.replace(old,'            stream = stream,\n            branchRecoveryCandidates = com.nuvio.app.features.player.branchDirectRecoveryCandidates(sourceUrl, branchRecoveryCandidates),\n        )\n\n        // External players')
+    old='                isCurrent = { generation == branchBestGeneration },'
+    assert block.count(old)==1
+    block=block.replace(old,old+'\n                branchRecoveryCandidates = items.drop(index + 1),')
+    destination.write_text(s[:start]+block+s[end:],encoding='utf-8')
+    field='    val branchRecoveryCandidates: List<com.nuvio.app.features.streams.StreamItem> = emptyList(),\n'
+    for name in ('PlayerModels.kt','PlayerScreenArgs.kt'):
+        p=player/name
+        change(p,'    val sourceAutoSelected: Boolean = false,\n)', '    val sourceAutoSelected: Boolean = false,\n'+field+')')
+    change(player/'PlayerScreen.kt','    sourceAutoSelected: Boolean = false,\n)', '    sourceAutoSelected: Boolean = false,\n    branchRecoveryCandidates: List<com.nuvio.app.features.streams.StreamItem> = emptyList(),\n)')
+    change(player/'PlayerScreen.kt','            sourceAutoSelected = sourceAutoSelected,','            sourceAutoSelected = sourceAutoSelected,\n            branchRecoveryCandidates = branchRecoveryCandidates,')
+    change(app/'PlayerDestination.kt','        sourceAutoSelected = launch.sourceAutoSelected,','        sourceAutoSelected = launch.sourceAutoSelected,\n        branchRecoveryCandidates = launch.branchRecoveryCandidates,')
+    state=player/'PlayerScreenRuntimeState.kt'
+    change(state,'    var sourceFallbackAttempts = 0','    var branchRecoveryCandidates by mutableStateOf(args.branchRecoveryCandidates)\n    var sourceFallbackAttempts = 0')
+    # Disarm immediately when a person chooses any other source or episode.
+    actions=player/'PlayerScreenRuntimeSourceActions.kt'
+    change(actions,'''internal fun PlayerScreenRuntime.switchToSource(
+    stream: StreamItem,
+    saveForReuse: Boolean = true,
+) {''','''internal fun PlayerScreenRuntime.switchToSource(
+    stream: StreamItem,
+    saveForReuse: Boolean = true,
+) {
+    branchRecoveryCandidates = emptyList()''')
+    change(actions,'''    autoSelection: PlayerSourceFallbackTried? = null,
+) {
+    if (''','''    autoSelection: PlayerSourceFallbackTried? = null,
+) {
+    branchRecoveryCandidates = emptyList()
+    if (''')
+    change(actions,'internal fun PlayerScreenRuntime.switchToLiveChannel(channel: LiveTvChannel) {','internal fun PlayerScreenRuntime.switchToLiveChannel(channel: LiveTvChannel) {\n    branchRecoveryCandidates = emptyList()')
+    change(actions,'internal fun PlayerScreenRuntime.switchToP2pSourceStream(stream: StreamItem) {','internal fun PlayerScreenRuntime.switchToP2pSourceStream(stream: StreamItem) {\n    branchRecoveryCandidates = emptyList()')
+    change(player/'PlayerSourceFallbackRun.kt','    sourceFallbackJob?.cancel()\n    autoSelectedSourceUrl', '    sourceFallbackJob?.cancel()\n    branchRecoveryCandidates = emptyList()\n    autoSelectedSourceUrl')
+    # Keep remaining candidates, not the original queue, across configuration changes.
+    change(player/'PlayerScreenRuntimePlaybackActions.kt','        initialProgressFraction = activeInitialProgressFraction.takeIf { positionMs == null },','        initialProgressFraction = activeInitialProgressFraction.takeIf { positionMs == null },\n        branchRecoveryCandidates = branchRecoveryCandidates,\n        stream = activeStream,\n        subtitleExtras = activeSubtitleExtras,')
+    (player/'BranchPlaybackRecovery.kt').write_text('''package com.nuvio.app.features.player
+
+import com.nuvio.app.features.streams.StreamItem
+
+private const val BRANCH_MAX_RECOVERY_SOURCES = 3
+internal const val BRANCH_BUFFER_TIMEOUT_MS = 20_000L
+
+// Recovery in an active player only uses already-resolved HTTP media. No external intents,
+// torrent consent, server-session creation or new provider fetch is triggered by a stall.
+internal fun branchDirectRecoveryCandidates(currentUrl: String, candidates: List<StreamItem>): List<StreamItem> =
+    candidates.asSequence().filter { stream ->
+        val url = stream.playableDirectUrl
+        url != null && url != currentUrl &&
+            (url.startsWith("https://", true) || url.startsWith("http://", true)) &&
+            !stream.shouldOpenExternally && !stream.needsUsenetPreparation &&
+            stream.serverTarget == null && !stream.needsLocalDebridResolve
+    }.distinctBy { it.playableDirectUrl }.take(BRANCH_MAX_RECOVERY_SOURCES).toList()
+
+internal fun PlayerScreenRuntime.tryBranchRecoveryAfterError(): Boolean {
+    if (branchRecoveryCandidates.isEmpty() || !shouldPlay || isNetworkOffline()) return false
+    if (isLiveSource || isLiveTvPlayback || isPartySynced || sportsSession != null || activeTorrentInfoHash != null) return false
+    if (isScrubbingTimeline || isTouchingTimeline || playbackSnapshot.isEnded) return false
+    val videoId = activeVideoId ?: return false
+    val remaining = branchDirectRecoveryCandidates(activeSourceUrl, branchRecoveryCandidates)
+    val next = remaining.firstOrNull() ?: run {
+        branchRecoveryCandidates = emptyList()
+        return false
+    }
+    val url = next.playableDirectUrl ?: return false
+    branchRecoveryCandidates = remaining.drop(1)
+    removeFailedStreamFromCache()
+    errorMessage = null
+    // Existing switch logic preserves playback position, request/response headers, subtitles and identity.
+    playReplacementSource(next, url, videoId)
+    return true
+}
+''',encoding='utf-8')
+    fallback=player/'PlayerScreenRuntimeSourceFallback.kt'
+    change(fallback,'    if (trySportsFallbackAfterError(message)) return\n    errorMessage = message','    if (trySportsFallbackAfterError(message)) return\n    if (tryBranchRecoveryAfterError()) return\n    errorMessage = message')
+    ui=player/'PlayerScreenRuntimeUi.kt'
+    change(ui,'''                        errorMessage = message
+                        if (message != null) {
+                            scrubbingPositionMs = null''','''                        if (message != null && tryBranchRecoveryAfterError()) {
+                            return@PlatformPlayerSurface
+                        }
+                        errorMessage = message
+                        if (message != null) {
+                            scrubbingPositionMs = null''')
+    effects=player/'PlayerScreenRuntimeEffects.kt'
+    change(effects,'            if (!tryFallbackToNextSourceAfterError(message)) trySportsFallbackAfterError(message)','            if (!tryFallbackToNextSourceAfterError(message) && !trySportsFallbackAfterError(message)) tryBranchRecoveryAfterError()')
+    change(effects, '    BindSportsFallbackEffects(isLoading = snapshotSignals.isLoading)\n', '''    BindSportsFallbackEffects(isLoading = snapshotSignals.isLoading)
+
+    // Restart the timer when playback advances, buffering ends, the user seeks/pauses,
+    // connectivity changes or a new source is opened.
+    val branchNetworkCondition = rememberNetworkCondition()
+    LaunchedEffect(
+        activePlaybackKey, snapshotSignals.isLoading, snapshotSignals.positionSeconds,
+        initialLoadCompleted, shouldPlay, isScrubbingTimeline, isTouchingTimeline,
+        branchNetworkCondition, errorMessage, branchRecoveryCandidates.isNotEmpty(),
+    ) {
+        if (branchRecoveryCandidates.isEmpty() || !initialLoadCompleted || !shouldPlay ||
+            !snapshotSignals.isLoading || errorMessage != null || isScrubbingTimeline ||
+            isTouchingTimeline || branchNetworkCondition == NetworkCondition.NoInternet) return@LaunchedEffect
+        delay(BRANCH_BUFFER_TIMEOUT_MS)
+        if (playbackSnapshot.isLoading && shouldPlay && errorMessage == null &&
+            credentialRefreshJob?.isActive != true && sourceFallbackJob?.isActive != true &&
+            usenetFallbackJob?.isActive != true) {
+            tryBranchRecoveryAfterError()
+        }
+    }
+''')
+    # Regression fixtures are compiled by the existing mobile test workflow when requested.
+    tests=m/'composeApp/src/commonTest/kotlin/com/nuvio/app/features/player'
+    tests.mkdir(parents=True,exist_ok=True)
+    (tests/'BranchPlaybackRecoveryTest.kt').write_text('''package com.nuvio.app.features.player
+
+import com.nuvio.app.features.streams.StreamItem
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BranchPlaybackRecoveryTest {
+    private fun stream(url: String) = StreamItem(addonName = "Test", addonId = "test", url = url)
+
+    @Test fun boundedOrderedDirectRecovery() {
+        val current = "https://example.invalid/current"
+        val a = stream("https://example.invalid/a")
+        val b = stream("https://example.invalid/b")
+        val c = stream("https://example.invalid/c")
+        val d = stream("https://example.invalid/d")
+        assertEquals(listOf(a,b,c), branchDirectRecoveryCandidates(current, listOf(
+            stream(current), a, a, stream("file:///private/video"), b, c, d,
+        )))
+    }
+
+    @Test fun externalAndUnresolvedLinksDoNotTriggerRecovery() {
+        val external = StreamItem(addonName = "Test", addonId = "test", externalUrl = "https://example.invalid/page")
+        val torrent = stream("magnet:?xt=urn:btih:fake")
+        assertEquals(emptyList(), branchDirectRecoveryCandidates("https://example.invalid/current", listOf(external, torrent)))
+    }
+}
+''',encoding='utf-8')
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--branch-source',type=Path,required=True)
@@ -3466,6 +3620,7 @@ class BranchMobileHost(context: Context) {
     integrate_genesis_catalog_keys(m)
     integrate_genesis_signed_pagination(m)
     integrate_genesis_playback(m)
+    integrate_genesis_recovery(m)
     (m/'branch-source-inventory.json').write_text(json.dumps({'reference':REF,'source_sha256':inventory,'status':'SOURCE INTEGRATED: existing engine, signed installer, FR-Badges, Branch branding, nine selectable logos, offline video splash, mobile email login layout and Extension Store; repository preview, Miru directory, signed update bridge; Android compile, remaining ecosystem directories, device verification and signing continuity pending'},indent=2))
     print('Native mobile base integrated; copied',len(inventory),'verified source/assets. Not a release.')
 
