@@ -5525,24 +5525,18 @@ internal class BranchSignedNativeSdkSession(
     change(origins,'        "flixclusive", "flixclusive-http" -> "Flixclusive"','        "flixclusive", "flixclusive-http", "flixclusive-native" -> "Flixclusive"')
 
     runtime=android/'core/network/BranchMobileRuntime.kt'
-    change(runtime,'    suspend fun approveSigned(token: String): AddAddonResult = signedMutex.withLock {',
-        '''    suspend fun installNativePackage(bytes: ByteArray, originOverride: String = ""): AddAddonResult = signedMutex.withLock {
-        val engine = host ?: return@withLock AddAddonResult.Error("Branch Giant Engine not ready")
-        val id = profile(true) ?: return@withLock AddAddonResult.Error("Sign in and select a profile first")
-        val sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    change(runtime,'    suspend fun approveSigned(token: String, allowUpdates: Boolean): AddAddonResult = installMutex.withLock {',
+        '''    suspend fun installNativePackage(bytes: ByteArray, originOverride: String = ""): AddAddonResult {
+        val engine = host ?: return AddAddonResult.Error("Branch Giant Engine not ready")
+        val id = profile(true) ?: return AddAddonResult.Error("Sign in and select a profile first")
+        val sha256 = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         return try {
-            val preview = withContext(Dispatchers.IO) { engine.prepareNativePackage(id, bytes, originOverride) { profile() == id } }
-            val ok = engine.approveSigned(id, preview.token, { profile() == id }) { url ->
-                val base = url.removeSuffix("/manifest.json")
-                pending[base] = id
-                try {
-                    AddonRepository.addAddon(url) is AddAddonResult.Success
-                } finally { pending.remove(base, id) }
+            val preview = installMutex.withLock {
+                withContext(Dispatchers.IO) { engine.prepareNativePackage(id, bytes, originOverride) { profile() == id } }
             }
-            if (ok) AddAddonResult.Success else {
-                engine.cleanupNativePackage(id, sha256)
-                AddAddonResult.Error("Native package registration failed")
-            }
+            val result = approveSigned(preview.token, false)
+            if (result !is AddAddonResult.Success) engine.cleanupNativePackage(id, sha256)
+            result
         } catch (e: CancellationException) {
             engine.cleanupNativePackage(id, sha256)
             throw e
@@ -5551,7 +5545,7 @@ internal class BranchSignedNativeSdkSession(
             AddAddonResult.Error(e.message ?: "Native package installation failed")
         }
     }
-    suspend fun approveSigned(token: String): AddAddonResult = signedMutex.withLock {''')
+    suspend fun approveSigned(token: String, allowUpdates: Boolean): AddAddonResult = installMutex.withLock {''')
 
     # Update BranchNativeInspection to support optional isolated install of eligible packages
     (common/'features/addons/BranchNativeInspection.kt').write_text('''package com.nuvio.app.features.addons
